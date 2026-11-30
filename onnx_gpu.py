@@ -71,13 +71,15 @@ def _on_cuda(build, check):
 
 
 def load(build, check, name: str):
-    """build(gpu): on CUDA when onnxruntime has it and it works, else on the CPU, logged: there, STT
-    takes 5 times as long."""
+    """build(gpu): on CUDA when it works, else on the CPU, logged: there, STT takes 5 times as long. An
+    onnxruntime without CUDA is the CPU build installed over onnxruntime-gpu, the same module: it took
+    the STT to the CPU, unlogged, on 2026-11-30."""
+    error = "this onnxruntime has no CUDA, the CPU build over onnxruntime-gpu?"
     if has_cuda():
         model, error = _on_cuda(build, check)
         if model is not None:
             return model
-        logger.error(f"{name} on the CPU, slower, until CUDA works again: {error}")
+    logger.error(f"{name} on the CPU, slower, until CUDA works: {error}")
     return build(False)
 
 

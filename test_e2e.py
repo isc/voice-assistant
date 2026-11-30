@@ -5,7 +5,7 @@ Sends commands to the /api/dry-run endpoint which calls the LLM but
 does NOT execute tool calls against Home Assistant. Verifies that
 the LLM produces correct tool calls for each scenario.
 
-Requires the server to be running (./ctl.sh start).
+Requires the server to be running (systemctl status voice-assistant).
 
 Usage:
     python test_e2e.py              # run all tests
@@ -281,7 +281,7 @@ def main():
         urllib.request.urlopen(f"{SERVER}/api/exchanges", timeout=5)
     except Exception:
         print(f"ERROR: Server not reachable at {SERVER}")
-        print("Start it with: ./ctl.sh start")
+        print("Start it with: sudo systemctl start voice-assistant")
         sys.exit(1)
 
     tests = TESTS

@@ -6,7 +6,7 @@ Custom voice assistant replacing Home Assistant's voice pipeline. Runs on ESPHom
 
 ### Voice pipeline
 - Wake word detection via ESPHome, automatic end-of-speech detection (Silero VAD); no transcription when nobody spoke
-- Local STT: Parakeet TDT 0.6B v3, via onnx-asr on Linux/CUDA or MLX on Apple Silicon
+- Local STT: Parakeet TDT 0.6B v3, via onnx-asr on CUDA
 - Local TTS: Phonon 40M French (Gradium), voice Noémie, on the CPU, one announcement per reply
 - Continuous conversation: follow-ups without the wake word, closed cleanly on "merci", "bonne nuit"; context kept 10 minutes
 
@@ -35,7 +35,7 @@ Custom voice assistant replacing Home Assistant's voice pipeline. Runs on ESPHom
 - Multi-round tool loop, concurrent tool calls ("éteins la lumière et dis-moi la météo")
 
 ### Infrastructure
-- Linux server in production (systemd, CUDA, Ollama); macOS for development (launchd, secrets in Keychain)
+- A Linux server with an NVIDIA GPU (systemd, CUDA, Ollama)
 - One server for several homes (`SITES`): each satellite talks to its own Home Assistant, with its own conversation, timers and speakers; a satellite at another site reaches the TTS through a relay (`TTS_BASE_URL`)
 - Automatic ESP reconnection; hot reload of Home Assistant entities via SIGHUP
 - Time zone taken from Home Assistant, so the server itself may run in UTC
@@ -46,7 +46,7 @@ Custom voice assistant replacing Home Assistant's voice pipeline. Runs on ESPHom
 
 ```
 ESP (wake word) → audio stream → voice_server.py
-                                   ├─ stt.py (Parakeet, ONNX or MLX) → transcript
+                                   ├─ stt.py (Parakeet, ONNX on CUDA) → transcript
                                    ├─ llm.py (OpenAI-compatible API) → tool calls or text
                                    │    ├─ ha_client.py → Home Assistant REST API
                                    │    ├─ timer.py → in-memory timers with ESP events

@@ -178,7 +178,7 @@ def step_test_connection(creds):
 
     print()
     print("Setup complete! The voice assistant can now access your calendar.")
-    print("Restart the server: ./ctl.sh restart")
+    print("Restart the server: sudo systemctl restart voice-assistant")
 
 
 def main():

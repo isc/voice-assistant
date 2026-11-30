@@ -79,9 +79,9 @@ except locale.Error:
     pass  # Fall back to system locale
 
 # Configuration via environment variables; satellite and Home Assistant are per site (sites.py)
-LLM_URL = os.environ.get("LLM_URL", "http://localhost:8080/v1/chat/completions")
+LLM_URL = os.environ.get("LLM_URL", "http://localhost:11434/v1/chat/completions")  # Ollama
 LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
-LLM_MODEL = os.environ.get("LLM_MODEL", "")  # empty = llama-server's only model
+LLM_MODEL = os.environ.get("LLM_MODEL", "")
 # The family's photos (AD-112): a read-only key of Immich's; without one, no photos
 IMMICH_URL = os.environ.get("IMMICH_URL", "http://localhost:2283")
 IMMICH_API_KEY = os.environ.get("IMMICH_API_KEY", "")
@@ -2462,7 +2462,7 @@ class VoiceAssistantServer:
     # === LLM ===
 
     async def process_with_llm(self, api: Optional[APIClient], text: str, dry_run: bool = False) -> Optional[str]:
-        """LLM via OpenAI-compatible API (local llama.cpp or cloud provider)"""
+        """LLM via OpenAI-compatible API (local Ollama or cloud provider)"""
         from llm import chat_completion, claims_completed_action
 
         self._dry_run = dry_run

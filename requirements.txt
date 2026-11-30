@@ -3,10 +3,18 @@ aiohttp>=3.13.3
 cryptography
 silero-vad-lite
 ptts
-onnxruntime
 numpy
 google-api-python-client
 google-auth-httplib2
 google-auth-oauthlib
 opening-hours-py
 fasttext-predict
+# The STT: Parakeet through onnx-asr, on CUDA 13 (its `hub` extra: the models' downloads, and `hf` for the
+# TTS's). Never its `cpu` extra nor `onnxruntime`: the CPU build installs the same module over
+# onnxruntime-gpu, and the STT ran on the CPU (AD-122)
+onnx-asr[gpu,hub]
+nvidia-cuda-runtime
+nvidia-cublas
+nvidia-cufft
+nvidia-curand
+nvidia-cudnn-cu13

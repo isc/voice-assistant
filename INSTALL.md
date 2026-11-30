@@ -1,12 +1,12 @@
 # Installation
 
-The production setup is a Linux server with an NVIDIA GPU (Ubuntu 24.04, the LLM served by
-Ollama, the server run by systemd). A Mac with Apple Silicon works for development.
+A Linux server with an NVIDIA GPU (Ubuntu 24.04, the LLM served by Ollama, the server run by
+systemd).
 
 ## Prerequisites
 
 - Python 3.11+
-- Linux with an NVIDIA GPU (STT through onnx-asr on CUDA), or macOS on Apple Silicon (STT through MLX)
+- Linux with an NVIDIA GPU and its driver, for CUDA 13 (the STT, through onnx-asr, and Ollama's LLM)
 - A Hugging Face account that accepted the conditions of [gradium/phonon-40m-fr](https://huggingface.co/gradium/phonon-40m-fr), the TTS model (gated, CC BY-NC 4.0)
 - Home Assistant instance (optional, for device control; also gives the home's location and time zone)
 - ESPHome device with wake word support (ESP32-S3, e.g. Home Assistant Voice PE)
@@ -25,28 +25,19 @@ sudo locale-gen fr_FR.UTF-8                           # dates are spoken in Fren
 sudo git clone https://github.com/isc/voice-assistant /opt/voice-assistant
 cd /opt/voice-assistant
 sudo python3 -m venv venv
-sudo venv/bin/pip install -r requirements-linux.txt -c constraints-linux.txt   # adds onnx-asr for the STT
-```
-
-`constraints-linux.txt` pins the versions charras runs (`pip freeze`, 2026-10-11): requirements are
-unpinned, and a fresh install would otherwise pull versions this code never ran with
-(aioesphomeapi 46 on that date). Refresh it with `venv/bin/pip freeze` after an upgrade.
-
-The STT then runs on the CPU, with the `onnxruntime` of `requirements.txt`. For the GPU, swap
-it for the CUDA build and its CUDA 13 libraries:
-
-```bash
-sudo venv/bin/pip uninstall -y onnxruntime
-sudo venv/bin/pip install onnxruntime-gpu nvidia-cuda-runtime nvidia-cublas nvidia-cufft nvidia-curand nvidia-cudnn-cu13
+sudo venv/bin/pip install -r requirements.txt -c constraints.txt
+# The venv's CUDA 13 libraries, found by onnxruntime-gpu without LD_LIBRARY_PATH
 NV=/opt/voice-assistant/venv/lib/python3.12/site-packages/nvidia
 printf '%s\n' "$NV/cu13/lib" "$NV/cudnn/lib" | sudo tee /etc/ld.so.conf.d/voice-assistant-cuda.conf
 sudo ldconfig
 ```
 
-Both builds install the same `onnxruntime` module, so a later `pip install -r requirements-linux.txt`
-brings the CPU one back and the STT silently drops to the CPU; restore the GPU one with
-`sudo venv/bin/pip install --force-reinstall --no-deps onnxruntime-gpu`. The startup log lists the
-ONNX execution providers.
+`constraints.txt` pins the versions charras runs (`pip freeze`, 2026-10-11): requirements are
+unpinned, and a fresh install would otherwise pull versions this code never ran with
+(aioesphomeapi 46 on that date). Refresh it with `venv/bin/pip freeze` after an upgrade.
+
+`onnxruntime-gpu` alone: the CPU build, `onnxruntime`, installs the same module over it, and the STT
+then runs on the CPU (AD-122). The journal says it at startup: `Parakeet STT model loaded (cuda)`.
 
 The LLM, Ollama in Docker. With several cards, replace `--gpus all` by the voice server's card,
 `--gpus device=<UUID>` from `nvidia-smi -L`, or the model spreads over all of them (charras: home-infra
@@ -111,27 +102,6 @@ sudo systemctl enable --now voice-assistant
 ```
 
 Deploying, reloading and logs: see [CLAUDE.md](CLAUDE.md#deployment-and-service-management).
-
-## Mac (development)
-
-```bash
-python3 -m venv venv
-source venv/bin/activate
-pip install -r requirements-mac.txt   # adds parakeet-mlx for the STT
-hf auth login                         # once: the TTS model is gated (see Prerequisites)
-cp .env.example .env                  # ESP and Home Assistant addresses
-```
-
-Secrets go in the macOS Keychain, where `run.sh` reads them:
-
-```bash
-security add-generic-password -a "$USER" -s voice-assistant-ha-token -w "YOUR_HA_TOKEN"
-security add-generic-password -a "$USER" -s voice-assistant-openai-key -w "YOUR_OPENAI_KEY"  # optional, for cloud LLM
-```
-
-Without a cloud key, `run.sh` also starts a local llama-server. Run the server in the foreground
-with `./run.sh`, or as a launchd service with `./ctl.sh install` (once), then the `ctl.sh`
-commands in [CLAUDE.md](CLAUDE.md#deployment-and-service-management).
 
 ## Google Calendar (optional)
 

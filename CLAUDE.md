@@ -2,14 +2,14 @@
 
 Custom voice assistant replacing Home Assistant's voice pipeline. Runs on ESPHome hardware (ESP32-S3 with wake word), fully local STT/TTS, with cloud or local LLM.
 
-Production runs on a Linux server ([Deployment](#deployment-and-service-management)); a Mac remains usable for development.
+It runs on a Linux server with an NVIDIA GPU, charras ([Deployment](#deployment-and-service-management)).
 
 ## Architecture
 
 ```
 ESP (wake word) ─┐
 Phone (web app) ─┴→ audio stream → voice_server.py / web_ui.py
-                                   ├─ stt.py (Parakeet: onnx-asr on CUDA, MLX on a Mac) → transcript
+                                   ├─ stt.py (Parakeet: onnx-asr on CUDA) → transcript
                                    ├─ llm.py (OpenAI-compatible: Ollama, or cloud) → tool calls or text
                                    │    ├─ ha_client.py → Home Assistant REST API
                                    │    ├─ weather.py → Open-Meteo API (free, no key)
@@ -34,7 +34,7 @@ Phone (web app) ─┴→ audio stream → voice_server.py / web_ui.py
 | `timer.py` | Timer manager: in-memory timers with asyncio scheduling, ESP native timer events; each remembers the browser that set it and whether its satellite shows it (AD-070) |
 | `push.py` | Web Push to the web app's browsers (RFC 8291 encryption, RFC 8292 VAPID, over `cryptography`): the server's key and each browser's subscription in `push.json` (600, gitignored, made at first start) |
 | `tts.py` | Phonon 40M French (Gradium), voice Noémie, on the CPU (AD-103): 48 kHz mono FLAC through ffmpeg (the Voice PE decodes no WAV), streamed to the satellite while it is made (`/tts/stream/`, AD-104), a file for the web app. The model, gated on Hugging Face, downloads once into its cache |
-| `stt.py` | Parakeet TDT 0.6B v3: onnx-asr on Linux/CUDA (server) or parakeet-mlx on Apple Silicon (Mac dev), picked by `STT_BACKEND` |
+| `stt.py` | Parakeet TDT 0.6B v3 through onnx-asr, on CUDA |
 | `onnx_gpu.py` | ONNX Runtime on the GPU shared with Ollama: one thread for the STT's runs, CUDA arenas that give their memory back after each run (AD-053), the CPU when CUDA fails (AD-055) |
 | `weather.py` | Open-Meteo weather API: geocoding, current conditions, 5-day forecast (French) |
 | `places.py` | Shops and places from OpenStreetMap, nearest to the home first: address, phone, the week's opening hours read by opening-hours-py; an event's place as its address (`address_of`, AD-072); a place's names in every language and its bounds, for the photos (`osm_place`, AD-112) |
@@ -49,9 +49,7 @@ Phone (web app) ─┴→ audio stream → voice_server.py / web_ui.py
 | `static/sw.js` | The PWA's service worker: the shell offline, and a timer's push shown as a notification (AD-070) |
 | `vad.py` | End of speech by Silero VAD, for the satellite's recordings and the phone's; a burst under 4 frames is no speech (AD-092); after a wake word, speech too quiet for it, heard amplified (AD-113); a request that stops mid-sentence, listened to on (AD-116) |
 | `language.py` | A transcript's language when fastText's `lid.176` (in `lid/`, CC-BY-SA, `lid/NOTICE.md`) is sure of it: a follow-up in another than its conversation's, and not French, is no request (AD-093, AD-119) |
-| `requirements-linux.txt` / `requirements-mac.txt` | Base deps (`requirements.txt`) plus the STT backend: onnx-asr (server) or parakeet-mlx (Mac) |
-| `run.sh` | Mac dev launcher: sources `.env`, reads secrets from the macOS Keychain, starts llama-server unless a cloud key is set |
-| `ctl.sh` | Mac dev service control via launchd; `./ctl.sh install` generates the (gitignored) plist |
+| `requirements.txt` / `constraints.txt` | The dependencies, the STT's `onnxruntime-gpu` and CUDA 13 libraries included, never the CPU `onnxruntime` (AD-122); the versions charras runs |
 | `test_e2e.py` / `test_hard_cases.py` | Dry runs (AD-047) judged on their tool calls: 23 everyday requests; the requests DECISIONS.md records a model getting wrong, several runs each (AD-081). `VOICE_SERVER` points them at a test server |
 | `test_scenarios.py` | Conversations replayed with the real LLM against fake homes whose device states each scenario sets, the server's own code running every call (AD-084): what a dry run's « OK » cannot show, a speaker offline, a state read. The homes' devices come from the live server's `/api/snapshot` (this machine only) |
 | `review/` | The nightly review (AD-074): Claude Code reads the day's interactions, fixes the obvious bugs (pushed and deployed), emails Ivan proposals that open a Desktop session; then runs the model-backed tests and emails a turn that regressed (AD-085, `review/README.md`) |
@@ -92,7 +90,7 @@ Phone (web app) ─┴→ audio stream → voice_server.py / web_ui.py
 - **The robot vacuum is the home's, by voice** (AD-106): a `vacuum` is « aspirateur » (also « robot », « roomba »), the home's like the alarm (`HOME_DEVICES`): Paris's Roomba i5, through HA's local iRobot integration (home-infra `paris/README.md`). The `vacuum` tool names no device: `start` (or resume), `pause`, `return_to_base`, which « arrête » means. A start cleans the whole flat, or the rooms its `room` names among those of the robot's map (AD-107): `vacuum_rooms` in `config.local.json`, each room's region id read off a schedule made in iRobot's app (home-infra `paris/README.md`), sent as iRobot's app sends it (`vacuum.send_command`); a room off the map starts nothing. `HAClient.vacuum` sends nothing to a robot already so (a start while it cleans would begin its round again) or off the Wi-Fi, and waits up to 10 s until it says it is so: the robot may refuse (flat battery, full bin). Its weekly schedules, the robot's own (those iRobot's app shows), are the `vacuum_schedule` tool's (AD-108): said, added, changed for one day (its time, its rooms, a room left out), removed, turned off and on; « on part en vacances jusqu'au 28 » turns them off until then, HA turning them back on at that date, charras up or not. Through Paris HA's custom integration `roomba_schedule`, which writes them on HA's own connection to the robot; offered where HA has loaded it (`HAClient.robot_schedules`, from `/api/config`). `get_state` says where it is and its battery (`sensor.<name>_battery`). Another home's is reached by naming it, as the alarm.
 - **The family's photos** (AD-112): `show_photos` searches Immich (charras, :2283) with a read-only key: `query` by its smart search (SigLIP2, French understood), `people` by the names of its faces, `place` by the city, region or country Immich names (« Bretagne » is Brittany, OpenStreetMap's names telling; a resort, the cities within its bounds), `when` as said (« l'été dernier », « Noël 2024 »), read by `photos.period`: gemma put « l'été dernier » a year too early whatever its description said. 20 photos at most, in the order taken. Asked from the app, they show in its conversation (`photos` on the call, `/api/photos/<id>`), the result saying the screen shows them only when named, and the prompt listing the screen apart from the speakers (« écran: Google Home »): « affiche-les sur le Google Home » then casts those same photos (AD-114); from the satellite, or naming the screen, a slideshow on the home's Nest Hub, one every 8 s, its date and place as the Cast title, then the screen let go, or left to whatever HA says plays there since. The screen fetches each by `/tts/photos/<token>.jpg`, which the Paris relay forwards, a token lasting an hour. `slideshow` moves it on, back, pauses or stops it, which the context message offers while it runs; anything else played on the screen ends it.
 - **Web UI on the tailnet, or the internet with a key**: port 8888 also answers on the LAN, where speakers fetch `/tts/` and `/spotify/stream.mp3`; everything else (UI, API, recordings) answers localhost and the tailnet. Tailscale Funnel publishes it at `https://charras-server.tailcef78d.ts.net/assistant/`, where a request (told apart by the proxy's headers) needs the `WEB_UI_KEY` cookie, dropped by `?k=<key>` (`web_ui.access_control`, AD-048). Hence relative URLs in `static/`: the app lives at `/` and at `/assistant/`. The microphone needs HTTPS, so voice works through Funnel only. Pages of other sites open in a browser there cannot use it: POSTs take a JSON body only, and the Host must be an IP address, `localhost`, the machine's name or a `*.ts.net` name (`web_ui.cross_site_guard`, AD-056).
-- **Secrets**: the server only reads env vars: `/etc/voice-assistant.env` on the server, the Keychain (`voice-assistant-ha-token`, `voice-assistant-openai-key`) through `run.sh` on a Mac. Its Web Push key it makes itself, in `push.json` (AD-070).
+- **Secrets**: the server only reads env vars, from `/etc/voice-assistant.env`. Its Web Push key it makes itself, in `push.json` (AD-070).
 
 ## Configuration (env vars)
 
@@ -104,11 +102,10 @@ Phone (web app) ─┴→ audio stream → voice_server.py / web_ui.py
 | `ESP_PASSWORD` | (empty) | Legacy password auth |
 | `ESP_NOISE_PSK` | (empty) | Noise encryption key (preferred) |
 | `WAKE_WORDS` | (empty) | Satellite wake words to keep active, by id (`okay_nabu,hey_jarvis`). Only this server can set them (AD-051); it does at each connection, which keeps them past a reflash or a new satellite. Empty leaves the satellite's own |
-| `LLM_URL` | `http://localhost:8080/v1/chat/completions` (llama-server) | OpenAI-compatible endpoint. Server: Ollama, `http://localhost:11434/v1/chat/completions` |
+| `LLM_URL` | `http://localhost:11434/v1/chat/completions` (Ollama) | OpenAI-compatible endpoint |
 | `LLM_API_KEY` | (empty) | If set, enables cloud mode (bearer auth, provider's default reasoning). Empty on the server |
-| `LLM_MODEL` | (empty) | Model name: `gemma4:12b-8k` on the server's Ollama (gemma4:12b with an 8192-token context, see INSTALL.md), e.g. `gpt-5.4-nano` in the cloud; empty lets llama-server use its only model |
+| `LLM_MODEL` | (required) | Model name: `gemma4:12b-8k` on the server's Ollama (gemma4:12b with an 8192-token context, see INSTALL.md), e.g. `gpt-5.4-nano` in the cloud |
 | `LLM_REASONING_EFFORT` | `none` local, unset cloud | Reasoning budget for thinking models. Keep `none` locally — thinking costs ~10s/round and empties `content` |
-| `STT_BACKEND` | `auto` | Parakeet backend: `onnx` (Linux/CUDA via onnx-asr, set on the server), `mlx` (Apple), or `auto` (MLX if installed, else ONNX) |
 | `HA_URL` | (required) | Home Assistant URL |
 | `HA_TOKEN` | (empty) | HA long-lived access token |
 | `HTTP_PORT` | `8888` | HTTP server port (TTS files + web UI) |
@@ -134,6 +131,7 @@ home-infra `charras/SETUP.md` §7–8b.
 
 ```bash
 sudo git -C /opt/voice-assistant pull     # deploy main
+cd /opt/voice-assistant && sudo venv/bin/pip install -r requirements.txt -c constraints.txt   # after a change to either
 sudo systemctl restart voice-assistant    # after code or env changes
 sudo systemctl reload voice-assistant     # SIGHUP → hot-reload HA entities
 sudo systemctl stop voice-assistant       # SIGTERM → graceful shutdown
@@ -142,19 +140,7 @@ journalctl -u voice-assistant -f          # logs
 ```
 
 `systemctl restart` returns before the models are loaded: the server is up once the journal says
-`Server running` (`Fatal error` otherwise), or `curl -s localhost:8888/health` answers 200. There, `status: degraded` with `device: cpu` under `stt`: Parakeet runs on the CPU, the card was full (AD-055). The TTS is always on the CPU (AD-103).
-
-On a Mac (dev), `./run.sh` runs the server in the foreground, and `ctl.sh` wraps launchd:
-
-```bash
-./ctl.sh install    # once: generates the plist and registers it with launchd
-./ctl.sh start      # waits for ready
-./ctl.sh stop       # graceful SIGTERM
-./ctl.sh restart    # after code changes, waits for ready
-./ctl.sh reload     # SIGHUP → hot-reload HA entities, waits for completion
-./ctl.sh status     # running/not running + PID
-./ctl.sh logs       # tail -f /tmp/voice-assistant.log
-```
+`Server running` (`Fatal error` otherwise), or `curl -s localhost:8888/health` answers 200. There, `status: degraded` with `device: cpu` under `stt`: Parakeet runs on the CPU: the card was full (AD-055), or this onnxruntime has no CUDA, an ERROR in the journal (AD-122). The TTS is always on the CPU (AD-103).
 
 ## Tests
 

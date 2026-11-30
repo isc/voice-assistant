@@ -21,7 +21,6 @@ from urllib.parse import quote, urlencode
 from aiohttp import WSMsgType, web
 from yarl import URL
 
-import onnx_gpu
 from ha_client import LOCAL_CONFIG, quieted
 from photos import SIZES
 from sites import Site, site_at_address
@@ -625,8 +624,7 @@ def setup_routes(app, server):
         Returns 200 when all required components are ready, 503 otherwise.
         ESP and calendar are reported but optional (don't affect the verdict).
         LLM is checked by configuration only — not pinged, to avoid token cost.
-        The STT on the CPU though the server has CUDA is `degraded` but still 200: slower,
-        working (AD-055).
+        The STT on the CPU is `degraded` but still 200: slower, working (AD-055).
         """
         # From the server, not `from voice_server import`: the service runs voice_server as __main__,
         # so that import loaded a second copy of the module
@@ -647,7 +645,7 @@ def setup_routes(app, server):
         ha_ready = any(home["ha"] for home in sites.values())
 
         is_cloud = bool(LLM_API_KEY)
-        llm_ready = bool(LLM_MODEL) if is_cloud else bool(LLM_URL)
+        llm_ready = bool(LLM_MODEL)
 
         components = {
             "stt": {
@@ -675,8 +673,7 @@ def setup_routes(app, server):
         }
 
         required_ok = stt_ready and tts_ready and llm_ready and ha_ready
-        lost_cuda = stt_ready and onnx_gpu.lost_cuda(server.stt)
-        status = "ok" if required_ok and not lost_cuda else "degraded"
+        status = "ok" if required_ok and components["stt"]["device"] == "cuda" else "degraded"
         body = {
             "status": status,
             "components": components,
