@@ -30,12 +30,21 @@ class ParakeetSTT:
 
         model = onnx_asr.load_model(
             self.MODEL,
-            # For the rest: the preprocessor in NumPy, the resampler never used (we pass 16 kHz)
-            providers=[onnx_gpu.CPU],
             asr_config=onnx_gpu.session_kwargs(gpu),
+            # On CUDA, onnx-asr's preprocessor made of convolutions (≥ 0.12): the STT twice as fast as with
+            # NumPy's (AD-123), which stays the CPU's
+            preprocessor_config={
+                **onnx_gpu.session_kwargs(gpu),
+                "use_numpy_preprocessors": not gpu,
+                "use_conv_preprocessors": gpu,
+            },
+            resampler_config={"providers": [onnx_gpu.CPU]},  # never used: we pass 16 kHz
         )
-        # The encoder's activations follow the recording's length (onnx-asr has no run options)
+        # The encoder's activations follow the recording's length (onnx-asr has no run options), and so
+        # do the preprocessor's
         onnx_gpu.shrinking(model.asr._encoder)
+        if gpu:
+            onnx_gpu.shrinking(model.asr._preprocessor._preprocessor)
         return model
 
     @staticmethod
