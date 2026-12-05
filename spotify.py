@@ -738,15 +738,20 @@ class Spotify:
             raise SpotifyError(f"{method} {url}: {type(e).__name__}") from None
 
     async def _web(self, method: str, url: str, **kwargs) -> tuple[int, Any]:
-        """A Web API call, tried again once when the network failed: a search that timed out on 2026-10-20 took
-        0.74 s when asked again. An HTTP error is Spotify's answer, kept."""
+        """A Web API call, tried again once when the network or Spotify's server failed: a search that timed out on
+        2026-10-20 took 0.74 s when asked again, one that got HTTP 503 on 2026-12-04 found the track 30 s later. Any
+        other HTTP error is Spotify's answer, kept."""
         for attempt, timeout in enumerate(_WEB_TIMEOUTS):
             try:
-                return await self._request(method, url, timeout=timeout, **kwargs)
+                status, body = await self._request(method, url, timeout=timeout, **kwargs)
             except SpotifyError as e:
                 if attempt:
                     raise SpotifySearchError(str(e)) from None
                 logger.warning(f"Spotify Web API, trying again: {e}")
+                continue
+            if status < 500 or attempt:
+                return status, body
+            logger.warning(f"Spotify Web API, trying again: HTTP {status}")
 
     async def _api(self, method: str, path: str, **kwargs) -> Any:
         """Call go-librespot; its 204 means no Spotify session."""

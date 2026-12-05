@@ -4242,6 +4242,19 @@ class TestSpotifyWebRetry(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(SpotifySearchError):
             await spotify._search("Prélude 2 de Bach", "track")
 
+    async def test_a_server_error_is_tried_again(self):
+        """2026-12-04 13:11: « le prélude numéro 2 de Bach » failed on Spotify's HTTP 503; searched 30 s later, found."""
+        spotify = self.spotify((503, None), (200, self.FOUND))
+        self.assertEqual(await spotify._search("Prélude 2 de Bach", "track"), [{"uri": "spotify:track:x"}])
+        self.assertEqual(spotify._request.await_count, 2)
+
+    async def test_a_server_error_twice_is_a_search_error(self):
+        from spotify import SpotifySearchError
+
+        spotify = self.spotify((503, None), (503, None))
+        with self.assertRaises(SpotifySearchError):
+            await spotify._search("Prélude 2 de Bach", "track")
+
     async def test_an_http_error_is_not_tried_again(self):
         from spotify import SpotifySearchError
 
