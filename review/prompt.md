@@ -8,7 +8,8 @@ Les données du jour, dans {data} :
   (`failed` : rien n'a été fait), la réponse, les temps de chaque étape, le site et l'appareil.
   `[Rien compris]` : aucune parole transcrite.
 - `journal.log` : le journal du serveur pour la journée (prompts, appels de fonctions, erreurs).
-- `previous.md` : ce que les revues précédentes ont déjà corrigé ou proposé.
+- `previous.md` : ce que les revues précédentes ont déjà corrigé ou proposé, puis les propositions
+  encore ouvertes dans la liste « À traiter » d'Ivan, chacune avec son identifiant.
 
 Le dépôt est ton répertoire de travail, à jour de `main`. Lis `CLAUDE.md`, puis ce dont tu as
 besoin (`DECISIONS.md`, `ROADMAP.md`, le code).
@@ -50,6 +51,16 @@ concrètes. Pas de proposition sans fait du jour qui la motive, pas de propositi
 `ROADMAP.md` ou dans `previous.md`, sauf fait nouveau qui la rend plus pressante (dis-le alors).
 Mieux vaut deux propositions solides que six faibles ; aucune est une bonne réponse.
 
+**Les propositions encore ouvertes** (`previous.md`) attendent Ivan dans sa liste. Pour chacune :
+- réglée depuis (un commit de `main` l'a faite, `DECISIONS.md` ou `ROADMAP.md` en a décidé, le code ne
+  la montre plus) : mets-la dans `resolved`, avec son identifiant et la raison en une phrase (le commit,
+  la décision). Elle sort de la liste. Seulement si tu l'as vérifié ;
+- un fait du jour la rend plus pressante : redonne-la dans `proposals`, avec le même `id`, ses faits mis à
+  jour (ceux du jour en premier) ; sa ligne se met à jour ;
+- sinon, n'en dis rien : elle reste ouverte telle quelle.
+
+Une proposition nouvelle n'a pas d'`id` : le script lui en donne un.
+
 Pour chaque proposition, `brief` est le message qui ouvrira une nouvelle session Claude Code dans
 `~/Code/voice-assistant` pour la traiter avec Ivan : autonome (la session ne verra pas cette revue),
 en français, avec les faits (citations, heures, extraits utiles du journal, fichiers et fonctions en
@@ -58,25 +69,27 @@ coder.
 
 ## Ta réponse
 
-Elle devient un email qu'Ivan lit sur son téléphone : il doit en saisir l'essentiel en quelques
-secondes. Phrases courtes, une idée par phrase. Plusieurs faits : une liste à puces, une puce par
-fait. Jamais un paragraphe de plus de trois lignes. Le détail (citations longues, extraits du
-journal, fonctions, raisonnement) va dans `brief`, que l'email ne montre pas.
+Chaque proposition devient une ligne de la liste « À traiter » qu'Ivan lit sur son téléphone : il
+doit en saisir l'essentiel en quelques secondes. Phrases courtes, une idée par phrase. Plusieurs
+faits : une liste à puces, une puce par fait. Jamais un paragraphe de plus de trois lignes. Le détail (citations longues, extraits du
+journal, fonctions, raisonnement) va dans `brief`, que la liste ne montre pas.
 
 En français, en Markdown sans tableau ni titre, dans les champs du JSON demandé :
 - `summary` : deux phrases, 40 mots au plus. La première dit combien de requêtes et d'où ; la
   seconde, ce qui a raté en quelques mots, ou que tout a marché. Ni heure, ni citation, ni le détail
-  des corrections et des propositions : l'email les montre juste après. Par exemple : « 7 requêtes,
-  toutes depuis l'application à Paris. Tout a marché, sauf une réponse redite prise à tort pour une
+  des corrections et des propositions, montrées à part. Par exemple : « 7 requêtes, toutes
+  depuis l'application à Paris. Tout a marché, sauf une réponse redite prise à tort pour une
   action inventée. »
 - `fixes` : une phrase par commit, 25 mots au plus : ce qui était faux, ce qui est corrigé. Ni le
-  SHA, ni le test, ni le nombre de tests qui passent : l'email met le lien du commit.
+  SHA, ni le test, ni le nombre de tests qui passent.
 - `proposals`, pour chacune :
   - `title` : le problème en une ligne, 12 mots au plus ;
   - `facts` : ce qui s'est passé, un élément par moment de la journée, trois à cinq, 25 mots au plus
     chacun (`14:06, « ce qui a été dit » : ce qui s'est passé`) ;
-  - `cause` : pourquoi, en une ou deux phrases ;
+  - `id` : seulement pour une proposition ouverte que tu reprends ;
+  - `cause` : pourquoi, en une ou deux phrases, la première ligne qu'Ivan voit ;
   - `leads` : les pistes, une par élément, une ou deux phrases chacune ;
   - `brief` : complet, lui, comme dit plus haut.
+- `resolved` : les propositions ouvertes réglées depuis, `id` et `why` ; vide le plus souvent.
 
-Chaque élément d'une liste devient une puce de l'email : ne commence pas par « - ».
+Chaque élément d'une liste devient une puce : ne commence pas par « - ».
