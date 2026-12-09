@@ -13,6 +13,44 @@ Amazon's own published source code and from a replacement board begun in 2024 an
 connectors: see [What Amazon's source code says](#what-amazons-source-code-says) and
 [Prior work](#prior-work-searched-on-2026-11-15).
 
+## Amazon's board, rooted: a route without a new board
+
+Found on 2026-12-09, from the projects' own repositories. It may make the replacement board
+unnecessary.
+
+- **The 5th generation without clock (`cannoli`) is unlocked** since 2026-11-15. firebreak
+  (Gamer92000) answers the SoC's boot loader in the instant it listens on USB at power-on, through
+  the `J9` pads under the base (three wires soldered: ground, D−, D+), sends it a modified U-Boot
+  that a flaw lets through (CVE-2026-46728), and leaves rooted Fire OS in slot A and a recovery in
+  slot B. The wires stay on: they are the way back.
+- **On it, satellites for Home Assistant.** echo-dot-assist runs one on rooted Fire OS. TECHO5 Dot
+  (HuskerMinion) puts Alpine Linux and one daemon in slot B: the wake word heard on the device
+  (microWakeWord, `okay_nabu` and `hey_jarvis` among others), echo cancellation, the light ring,
+  « in daily use on several units across board revisions ». It detects which amplifier, converter
+  and ring driver the board carries, both makes of each.
+- **This server would likely take a TECHO5 Dot as it takes a Voice PE**: its daemon (EchoLocal's,
+  developed further) speaks ESPHome's native API, and its source handles announcements that start
+  a conversation (`echod/internal/feature/voice/announce.go`), which is how this server replies
+  (**inferred** from its README and its files' names; not tried). Whether its player takes our
+  replies, 48 kHz FLAC streamed while they are made, is to check.
+- **The model with clock (`cheesecake`)**: one owner of several adapted firebreak and booted a
+  recovery on it (chrisbraucker, echo-dot-assist issue 253, 2026-11-27). No satellite software on
+  it yet: parity with the model without clock first, then the display, through Amazon's own display
+  service, which has a clock face and raw pixel writes. TECHO5 Dot does not list it. Same SoC and
+  boot chain as `cannoli`: a port, not a new hole to find (**inferred**).
+- **Amazon's update of 2026-11-25 is the risk**: Fire OS 6575.1, build 8888, for both models
+  (**from** FTVDB). Everything above is built for build 8349 (2026-10-27). Units on 8149 unlock as
+  they are, older ones take a one-way upgrade to 8349 first, and on 8888 TECHO5's installer stops
+  with nothing written. Whether 8888 closes the hole or is only untried is not known: an owner
+  asked on 2026-12-09 (techo5-dot issue 105), no answer yet. Both projects say to keep a unit off
+  Wi-Fi until it is installed.
+- **What it costs**: three wires, a USB cable, an evening per unit. It keeps the whole device,
+  the clock included once supported.
+
+For the household's three units: their build is in the Alexa app (the device's settings, About,
+« Device software version »: `13323246980` is 8349, `13759592580` is 8888). One not yet on 8888
+stays off Wi-Fi until this is settled. The Echo Pop has no exploit (echo-dot-assist issue 188).
+
 ## Telling the model without opening it
 
 - A sphere with no 3.5 mm jack at the back, only the power socket: 5th generation (the 4th has the jack).
@@ -166,13 +204,23 @@ and two close-ups: the half with [`U23` and `U6`](photos/mic-board-closeup.jpg),
   what marking and package say together. Its datasheet is public.
 - Three microphones are fitted: `MK1`, `MK2` and `MK4`. A fourth footprint, `MK3`, is empty: a
   port hole and bare pads. **Read.** They are analog, since they go through the converter.
-  **Inferred.** Each can carries two lines of text and a data matrix, not read.
+  **Inferred.** Each can carries two lines of text and a data matrix, not read. The converter's
+  first three channels are the microphones and its fourth is unwired (**from** TECHO5 Dot): no
+  echo reference comes back through this board, Amazon's is the played audio looped back inside
+  the SoC.
 - `U6`: a black block about 2 mm square and 1 mm high, with pads on its sides, marked with a dot,
   three characters (a `2`, then `3` or `9`, then `5` or `S`) and a data matrix. **Inferred** to be
   the accelerometer behind the tap gestures Amazon gave this generation: the package is that of
-  one, and nothing else on this face would be.
+  one, and nothing else on this face would be. Read as `235`, it is ST's way of marking its small
+  accelerometers: a date code, 2022 week 35, the product in the data matrix (**from** ST's forum).
+  ST's LIS2DW12, whose driver Amazon builds, carries a `T` besides, and is 0.7 mm high: so more
+  likely a LIS2DH12 or LIS2DE12 (2 × 2 × 1 mm), unless Amazon's lots drop the `T`. Its identity
+  register (0x0F) answers 0x33 for those, 0x44 for a LIS2DW12.
 - `RT1`, `RT2`: thermistors by their designators, for the temperature this generation reports.
-  **Inferred.**
+  **Inferred.** Amazon's device tree has five, all Murata NCP03WF104 (100 kΩ), each pulled up to
+  1.8 V through 100 kΩ and read by the SoC's ADC, not by an I2C part: so these two reach the main
+  board as analog lines through the 25-contact cable (**inferred**). A new board can leave them
+  unconnected; the room's temperature is better read away from the speaker's amplifier anyway.
 - `U1`: marked `45575` / `M2113` / `BAA`, a package with pads on its sides, the largest after `U23`.
   **Read**, on two photos. A Silego (now Renesas) GreenPAK programmed for Amazon, `SLG4BZ45575`, at
   I2C address 0x08: buttons, the microphone-off state, which it holds in hardware, the mute LED and
@@ -181,10 +229,19 @@ and two close-ups: the half with [`U23` and `U6`](photos/mic-board-closeup.jpg),
   `45575` is the part, the rest its lot.
 - `U3`: marked `CM5` after a bar, five or six pins. `CM5` is the marking of TI's SN74LVC1G125 in an
   SC70 package, a single buffer whose output can be switched off (**from** TI's and distributors'
-  marking tables). What it gates is not known: a line of the converter, cut when the microphones are
-  switched off, would be its obvious use.
+  marking tables). It gates the converter's data `SDTO1` on its way to the cable, and `U1` drives
+  its output enable (**from** esphome-dot's `pinout.md` and `i2c-gpio.md`): the microphone-off
+  button cuts the audio in hardware, before it leaves this board, whatever the main board does.
 - `VR1`: a five-pin regulator marked like `3T=225`, its first character and the `=` uncertain. The
-  Echo Spot's boards carry regulators marked `3T=653` (**from** Dorey). Not identified.
+  Echo Spot's boards carry regulators marked `3T=653` (**from** Dorey). The format is Richtek's
+  (MediaTek's own regulator maker): a product code, `=`, then a date and lot, so `3T` is the part,
+  and the codes next to it (`3Q`, `3W`, `3X`) are 5-pin LDOs; Richtek no longer publishes which part
+  `3T` is (**from** DigiKey's forum and Richtek's datasheets). Both converters make the microphones'
+  bias themselves (**from** their datasheets), yet Dorey notes on the Echo Spot's board a
+  « microphone power » that drops to 0 V when muted. So `VR1` is likely a supply that the mute
+  switches off, or the light sensor's 1.8 V, which matters for
+  [contact 23](#the-25-contacts-as-far-as-known) (**inferred**): its output, measured with the
+  microphones on and off, tells.
 - `U5` (six bare pads) and `U25` are empty footprints.
 
 That Echo Spot board, of 2024, is a close relative of this one: an AK5704, three microphones, a
@@ -204,16 +261,37 @@ none of it maps over as is, but it says what to look for on the 25 contacts.
 - This face has no chip: three rows of 19 gold points, and four gold strips along one edge. **Counted.**
 - The LEDs are on the other face, against the fabric. Not seen.
 - **Its drivers are on the flex**, out of sight: three 36-channel LED drivers on the main board's
-  I2C bus, at 0x30, 0x32 and 0x33 (**from** Amazon's source code). Nothing near `J1` on Amazon's
-  main board is big enough to drive a matrix: a 6-pin part marked `SKB`, two transistors
-  (**read**). So the 10-contact cable carries the I2C bus, an enable, a fault line and power
-  (**inferred**). The channel maps run in groups of five, a matrix five dots high, which fits the
-  « 5 × 21 » a forum poster counted (**inferred**).
+  I2C bus (**from** Amazon's source code, see [below](#what-amazons-source-code-says)). Nothing near
+  `J1` on Amazon's main board is big enough to drive a matrix: a 6-pin part marked `SKB`, two
+  transistors (**read**).
+- **Its power is switched, and cut on a fault.** The drivers' LED supply is a rail the SoC switches
+  on (GPIO17), and a fault line (GPIO61, active low) makes Amazon's driver switch it off at once
+  (**from** the source code). None of the three drivers has a fault pin (**from** their
+  datasheets): the `SKB` beside `J1` is the switch. TI's marking lookup gives `SKB` as the
+  **TPS25200**, a 2 × 2 mm, 6-pin protected switch for 5 V rails: enable, an open-drain fault flag
+  (over-current, over-voltage, heat), a current limit set by one resistor, its output clamped to
+  5.25–5.55 V. So the display's LEDs run from about **5 V** (**inferred**). The three drivers sink
+  the LEDs' current, the anodes on that rail. The enable (GPIO63) is one line for the three drivers.
+  So the 10-contact cable carries the switched 5 V, the drivers' own supply if it is another, the
+  enable, the I2C bus and grounds; the fault line stays on the main board, between the switch and
+  the SoC (**inferred**). A new board takes the same switch, or none.
+- **Its dots**: 108 channels, three times 36, one dot each (the drivers are RGB drivers, used here
+  channel by channel). Amazon's maps put the channels of two drivers in runs of five, columns of a
+  matrix five dots high, which fits the « 5 × 21 » a forum poster counted, with three channels to
+  spare (**inferred**). Where each column sits on the face is decided in Amazon's closed software,
+  not in the source code: a new board finds it by lighting the channels one at a time, a matter of
+  minutes once it talks to the drivers.
 
 ### Speaker (kept)
 
 [Photo](photos/speaker.jpg). A driver of about 1.7 inches (**from** Dorey: 1.73) in a sealed plastic
 box, reached through two pads. Its impedance is not measured.
+
+Amazon equalises it hard: 16 biquads, about +17 dB at 60 to 120 Hz and −7 dB at 3 kHz against
+1 kHz, then a four-band limiter (**from** TECHO5 Dot, which reads them from Fire OS's
+`/vendor/etc/audio-algorithms` and plays through them). A new board's amplifier would need the same
+curve: the TAS5805M has the biquads for it in its own DSP (**inferred**), and a rooted unit's Fire
+OS holds the coefficients.
 
 ## The two ribbon cables
 
@@ -227,6 +305,28 @@ box, reached through two pads. Its impedance is not measured.
 The widths are read on photos of each tip against a ruler. A 10-contact cable at the common 0.5 mm
 pitch is 5.5 mm wide. The 25 were counted as 24 gaps along four lines across the enlarged photo; the 10 on the connector and
 again on the cable. Each cable has `P1` and a small triangle printed at its tip: the mark of contact 1.
+
+Both cables most likely have their contacts on the face towards the board, which takes
+bottom-contact connectors (**inferred** from the photos): plugged in, the display cable shows its
+`P1` and the microphone cable its `MLB` on the face away from the board, and neither print is on
+the face of its tip that carries the contacts. Whether the microphone cable's tip photo is of its
+`MLB` end is not recorded: a glance at the cable settles it. A connector of the other kind would
+touch nothing, or, the cable turned over, every contact in mirror.
+
+**Connectors with contacts on both faces** take the cable either way, and the question goes. Both
+exist in the original's shape, back-flip, the lid lifting on the side away from the cable (**from**
+their makers' drawings, stock at JLCPCB on 2026-12-09):
+
+| | Part | LCSC | Height | Stock |
+|---|---|---|---|---|
+| 25 contacts, 0.3 mm | Molex 502598-2593, esphome-dot's choice | C3168400 | 1.15 mm | none |
+| | Hirose FH35C-25S-0.3SHW(50) | C424661 | 0.9 mm | 42 660 |
+| 10 contacts, 0.5 mm | Hirose FH34SRJ-10S-0.5SH(50) | C324723 | 1.0 mm | 11 373 |
+
+Both 25-contact parts draw their pads staggered, as the cable's are, and expect a cable 7.8 mm
+wide and 0.2 mm thick; the 10-contact one a cable 0.3 mm thick. The widths read on the photos
+(7.6 and 5.3 mm) are within their error of the standard widths: the caliper, with its battery,
+checks width and thickness before a connector is ordered.
 
 ### The 25 contacts, as far as known
 
@@ -242,10 +342,24 @@ AK5704's pins), its numbering, unchecked on ours:
 | 13 | BCLK, the bit clock | 17 | SDTO1, the microphones' data, through the buffer `U3` |
 | 21 | I2C SCL | 23 | TVDD, 1.8 V |
 
-Contacts 5, 7, 9, 18 to 20, 22, 24 and 25 are not named. Amazon's source code would put there the
-accelerometer's own I2C bus, the thermistors' analog lines, perhaps a second supply (**inferred**).
-TVDD at 1.8 V is the converter's interface supply: the bus and the clocks are 1.8 V logic, which an
-ESP32-S3's 3.3 V pins need translating to (**inferred**).
+Contacts 5, 7, 9, 18 to 20, 22, 24 and 25 are not named. Amazon's source code puts on this board
+two things besides the bus above that must reach the main board: the accelerometer, on a bus of
+its own (two lines, and likely an interrupt), and the thermistors `RT1` and `RT2`, read as analog
+lines (two). That leaves three or four contacts for a second supply or more grounds (**inferred**).
+The light sensor's interrupt needs none: it goes through `U1`.
+
+TVDD at 1.8 V is the converter's interface supply: every digital pin of the AK5704 follows it, and
+its I2C pull-ups may not exceed TVDD + 0.3 V (**from** its datasheet). So the bus and the clocks
+are 1.8 V logic, which an ESP32-S3 cannot read: its inputs need 2.5 V for a high at 3.3 V, and a
+WROOM module brings out no 1.8 V pin but two on one version (**from** Espressif's datasheets).
+
+**Feeding 3.3 V on contact 23 instead** would spare the translators. Every part on that bus takes
+it on its interface supply (the AK5704's TVDD runs from 1.65 to 3.6 V, the TLV320ADC5140's IOVDD
+at 3.3 V, the TMP108, the buffer, every GreenPAK), except the light sensor: the TSL2540's own
+supply stops at 2.0 V (2.2 V absolute), though its I2C and interrupt pins take up to 3.4 V (**from**
+the datasheets). So it holds if the TSL2540 is fed by `VR1`, a local regulator, rather than by
+contact 23. One continuity check on the microphone board settles it, from contact 23 to the
+TSL2540's supply pin; until then, translators.
 
 ## What Amazon's source code says
 
@@ -268,26 +382,44 @@ clock, both built on `arch/arm/boot/dts/mediatek/cannoli-cheesecake.dtsi`. Read 
   the SoC (GPIO41).
 - **The microphones' audio**: TDM, four channels of 32 bits at 96 kHz, `dsp_b` format, the bit
   clock inverted; the converter drives the bit and frame clocks, the SoC gives it a 24.576 MHz
-  master clock.
-- **The display**: three LED drivers of 36 channels on the main bus (`i2c0`) at 0x30, 0x32 and
-  0x33, TI LP5036, ISSI IS31FL3246 or Awinic AW21036 depending on the unit; an enable (GPIO63), a
-  power switch (GPIO17), a fault line (GPIO61). The light ring's driver shares the bus at 0x31, in
-  the same three makes: Dorey's « W4970 3246 » is the ISSI.
-- **The amplifier**: a MAX98396 or a TI TAS2764, I2S from the SoC, 2 × 32 bits at 96 kHz.
-- **The accelerometer**: on a bus of its own, read by the DSP, not by Linux; Amazon's build adds
-  ST's LIS2DW12 driver, the likely `U6` (**inferred**).
+  master clock. Amazon's AK5704 driver (`sound/soc/codecs/ak5704.c`, read on 2026-12-09) also
+  offers a plain stereo mode besides TDM, and three clockings: an external master clock, a PLL on
+  the bit clock (the converter then a slave), or a PLL on the master clock. It sets all four inputs
+  differential, and the converter powers the microphones itself (`MPWR`, 1.8, 2.5 or 2.8 V or
+  AVDD, a register).
+- **The display**: three LED drivers of 36 channels on the main bus (`i2c0`): TI LP5036 or ISSI
+  IS31FL3246 at 0x30, 0x32 and 0x33, or Awinic AW21036 at 0x34, 0x37 and 0x35, depending on the
+  unit; an enable (GPIO63), the LEDs' supply switched by GPIO17 (`disp_power`, the drivers'
+  `vled-supply`), a fault line (GPIO61) on which the driver cuts that supply. The light ring's
+  driver shares the bus, in the same three makes, at 0x31 (TI, ISSI) or 0x36 (Awinic), with a
+  supply switched apart (GPIO64): Dorey's « W4970 3246 » is the ISSI. Each display driver has a
+  `frame-channel-map`, see [the display](#clock-display-kept-if-it-can-be-driven). The ISSI and the
+  Awinic share a footprint, and one address pin that reads ground, SDA, supply or SCL: tied the same
+  way, they give exactly these two sets of addresses (**from** their datasheets), so one flex takes
+  either.
+- **The light sensor's interrupt** goes to `U1`, which passes it on with its own: no contact of the
+  cable for it.
+- **The thermistors**: five 100 kΩ NTCs read by the SoC's ADC, two pairs sharing a channel through
+  a switch (GPIO62); the TMP108 thermometers, the microphone board's at 0x48 included, are disabled
+  in the DVT build, perhaps not fitted on a unit sold. See [`RT1`, `RT2`](#microphone-and-button-board-kept).
+- **The amplifier**: a MAX98396 (0x38) or a TI TAS2764 (0x3e) on `i2c3`, I2S from the SoC, 2 × 32
+  bits at 96 kHz; an INA231 measures the power drawn.
+- **The accelerometer**: on a bus of its own (`i2c2`), read by the DSP, not by Linux; Amazon's
+  build adds ST's LIS2DW12 driver, the likely `U6` (**inferred**). Its bus, and likely an
+  interrupt, cross the 25-contact cable.
 
 The tree gives no supply voltage for the microphone board or the display, and no contact numbers.
+The release holds the kernel, U-Boot and some libraries, not the software that draws on the display.
 
 ## What differs from the published teardowns
 
 Brian Dorey opened a 5th generation without clock. This unit, with clock and made in 2022, differs:
 
-- the converter is an AKM AK5704, where his is a TI TLV320ADC5140, as is Pallav Aggarwal's, whose
+- the converter is an AKM AK5704, where Dorey's is a TI TLV320ADC5140, as is Pallav Aggarwal's, whose
   microphone board is otherwise this one (`MK1`, `MK2`, `MK4` fitted, `MK3` empty, `U1` a `45575`):
   **inferred**, Amazon built this board with either converter, and a replacement board that must
   serve other units than this one has to drive both;
-- the light ring's driver is a TI LP5036, where he reads `W4970 3246`;
+- the light ring's driver is a TI LP5036, where Dorey reads `W4970 3246`;
 - there is the display, its cable and its connector `J1`.
 
 ## Prior work, searched on 2026-11-15
@@ -305,7 +437,14 @@ Amazon's source code and the FCC filings. For this model:
   25-contact cable's contacts half traced (see [above](#the-25-contacts-as-far-as-known)); `U1`'s
   registers and the AK5704's start-up sequence read with a logic analyser, the captures with them.
   Nothing on the display. Its connectors: Molex 502598-2593 for the 25, Adam Tech ADC-055B-9 for
-  the socket, SF2212 spring contacts for the speaker.
+  the socket, SF2212 spring contacts for the speaker, with two 1.6 mm holes beside them for the
+  plastic pins of a cap. Its board is at KiCad's default 1.6 mm, not a measured thickness. Last
+  commit November 2024.
+- **Someone else with the clock model**: an issue on esphome-dot (paolofaz, 2026-10-05) asks
+  whether anyone has looked at the 5 × 21 display, to drive it from an ESP32-S3, and offers photos,
+  continuity checks and logic-analyser captures of their unit. Its author has no unit with a display;
+  closed on 2026-10-10, nothing published since, in that repository or in paolofaz's. A contact
+  worth making before probing the display's cable: one of the two may have done it already.
 - **Amazon's GPL source code**, which describes the board: see
   [What Amazon's source code says](#what-amazons-source-code-says).
 - **The FCC filings**: `2A4DH-1115` with clock, `2A4DH-0821` without, granted in September 2022.
@@ -317,20 +456,21 @@ Amazon's source code and the FCC filings. For this model:
   2026, boards due in April 2027) is for the 3rd generation, whose microphone board and 40-contact
   cable are others; its repository and its issues name no later generation. echo-419 drew an
   EasyEDA schematic for the 4th generation in April 2023, four commits, nothing since.
-- **Amazon's own board made to run other software: not possible yet.** The projects that do it
-  (echo-dot-assist, EchoLocal, EchoMuse, TECHO5) cover the 2nd and 3rd generations and the Echo
-  Show; the 4th and 5th generations and the Echo Pop have no known exploit. One person has been
-  reading the 5th generation's boot chain (MT8519, « cannoli ») since October 2026, asking for a
-  signed download agent, with no way in so far.
-- **The nine pads under the base** (`J9`): one set of multimeter readings on the forum, its author's
-  own numbering, 12 V on one pad, no protocol found. Of use to a root, not to this board.
+- **Amazon's own board made to run other software: possible since November 2026**, for the model
+  without clock first. See [Amazon's board, rooted](#amazons-board-rooted-a-route-without-a-new-board).
+  The 4th generation followed on 2026-12-06; the Echo Pop still has no exploit.
+- **The nine pads under the base** (`J9`): USB and a serial console. Ground is the centre pad, D−
+  the one below it, D+ the corner pad left of D− (**from** echo-dot-assist and firebreak); the
+  serial console's TX is the top centre pad, the power socket up (**from** echo-dot-assist's
+  issue 253). Never +5 V on them.
 - **The shell and the speaker reused**: the « Franken Dot » of August 2026 keeps those two, wires
   soldered to the speaker's two pads, a Waveshare ESP32-S3 audio board and its screen glued over
   the buttons. All of the Echo's electronics are taken out.
 
 So the 25-contact cable is half traced and its signals are all named; the display's cable is not
-traced, but what it must carry is known. Worth searching again before a board is drawn: LocalDot's
-author, or a buyer of his board, is the likeliest to turn to the later generations.
+traced, but what it must carry is known. Searched again on 2026-12-09: no replacement board for the
+4th or 5th generation; LocalDot's last commit is of 2026-11-16, and Hackaday's article on it
+(2026-11-22) only drew requests for the later ones.
 
 ### The Echo Pop, the household's other model
 
@@ -338,7 +478,7 @@ Not opened. **From** Dorey's teardown of it, and a search like the one above: no
 and no pinout published, no exploit (« churro », secure boot on); one repository reuses its speaker
 alone. It is built otherwise: one main board carries the microphones (three under the top, one at
 an edge), the three buttons, four LEDs behind a light pipe, the converter (an ES7243, from a
-reader of his) and the amplifier (a TI TAS5805M). The shell holds besides only the speaker, on
+reader of Dorey's) and the amplifier (a TI TAS5805M). The shell holds besides only the speaker, on
 spring tabs, and a small board for the 12 V jack. A board for it would have no cable to trace, and
 nothing to reuse but the shell, the speaker and the jack: its own microphones, placed under the
 shell's holes, and its own buttons under the caps. It opens by prying off the fabric front, held
@@ -347,12 +487,15 @@ by foam tape.
 ## What a replacement board would carry
 
 - The same outline and holes, the barrel socket and the two speaker contacts at the same places.
-- A 25-contact and a 10-contact ribbon connector, where the cables reach. esphome-dot chose a Molex
-  502598-2593 for the 25.
+- A 25-contact and a 10-contact ribbon connector, where the cables reach, with contacts on both
+  faces (see [the two ribbon cables](#the-two-ribbon-cables)).
 - A microcontroller with Wi-Fi running ESPHome, which is what this assistant's server already talks
   to: an ESP32-S3.
-- Level translators between its 3.3 V pins and the microphone board's 1.8 V bus and clocks
-  (**inferred** from TVDD, to measure).
+- Level translators between its 3.3 V pins and the microphone board's 1.8 V bus and clocks, unless
+  the TSL2540 turns out not to be on contact 23 (see [the 25 contacts](#the-25-contacts-as-far-as-known)).
+  The display's drivers read 1.2 to 1.4 V as a high, and the LP5036 and the AW21036 take a 3.3 V bus
+  whatever their supply; the IS31FL3246 takes it only from a supply of 3.0 V or more (**from** their
+  datasheets): their supply, measured on the running unit, decides whether that bus needs one too.
 - On the microphone board's bus: `U1` to release the converter's reset and read the buttons and
   the microphone-off state, then the converter itself, an AK5704 or a TLV320ADC5140 as the unit
   has. On the main bus, the display's three drivers behind `J1`, their enable and power switch.
@@ -371,13 +514,27 @@ by foam tape.
   esphome-dot (`ak_comp.h`, `i2c.md`, `pll.md`) and in Amazon's Linux driver; the TLV320ADC5140's
   in mainline Linux (`tlv320adcx140.c`). A component shaped as ESPHome's `es7243e`, a hundred and
   fifty lines, for each (**inferred**). `U1` and the display's drivers likewise.
-- **Echo cancellation**, to hear the wake word over music: not in ESPHome as of 2026.11. Two
-  external components try it on an ESP32-S3, neither proven there
-  ([esphome-audio-stack](https://github.com/n-IA-hane/esphome-audio-stack), ESP-SR;
-  [esphome-aec](https://github.com/matt123p/esphome-aec), SpeexDSP). LocalDot's ESP32-S3 alone did
-  it « quite good, not perfect », then its author moved it to an ESP32-P4. The Voice PE does it on
-  its XMOS. The open question that most moves the design: an ESP32-S3 alone, or with an XMOS or a
-  P4 beside it.
+- **No TDM needed.** The AK5704 also gives plain I2S at 16 kHz, its first two channels on `SDTO1`,
+  as a slave whose PLL locks on the bit clock alone (`MCKI` grounded, 32 or 64 fs) or on a master
+  clock of 256 fs from the ESP32-S3; the TLV320ADC5140 sets its clocks itself from the bit and frame
+  clocks (**from** their datasheets). So ESPHome's ordinary `i2s_audio` microphone, at the rate the
+  wake word wants, takes either; it reads no TDM frame anyway, as of 2026.12. The AK5704's second output, `SDTO2`, shares its pin with a TDM
+  input that AKM says to ground when unused: not to be switched on before that pin is checked.
+- **Echo cancellation**, to hear the wake word over music: still not in ESPHome's core in
+  2026.12.0b2, and not soon: its audio maintainer declined Espressif's audio libraries in core
+  (2026-07-31), and the one open attempt (PR 21594) is a draft tried on a classic ESP32. The Voice
+  PE does it on its XMOS. LocalDot's ESP32-S3 alone did it « quite good, not perfect », then its
+  author moved to an ESP32-P4. **On an ESP32-S3 alone, it now has a working report**: the Onju
+  Voice (an ESP32-S3 N16R8) with the external component
+  [esphome-audio-stack](https://github.com/n-IA-hane/esphome-audio-stack) (Espressif's AEC, the
+  played audio as its reference), the wake word heard over music on two units (2026-11-18 to 20).
+  The cost, measured there: about 50 % of core 0 while music plays, 70 % during a reply; internal
+  RAM is the limit (an 80 kB contiguous block at boot), with PSRAM needed; filter length 8, since
+  the echo's delay moves by 60 ms from one playback to the next. Two microphones at once
+  saturated core 0. [esphome-aec](https://github.com/matt123p/esphome-aec) (SpeexDSP) now wants
+  the reference captured in the microphones' own frame, tried on a P4 only. So the open question
+  narrows: an ESP32-S3 with 8 MB of PSRAM alone, one microphone, at about half a core, is
+  plausible; an XMOS or a P4 buys margin and the other microphones.
 
 ## What it would cost
 
@@ -389,7 +546,7 @@ what JLCPCB's grid gives (935 $ for five): a dearer maker, not a reason to doubl
 
 - **The bare board**: 4 layers, 77 × 77 mm, 1.2 mm thick, five of them: 8 $.
 - **Parts, a board**: about 13 $. An ESP32-S3-WROOM-1 module (5.4 $), a TAS5805M amplifier fed
-  from the 12 V (1.3 $), twelve addressable LEDs (1 to 1.4 $), the two ribbon connectors (0.2 $),
+  from the 12 V (1.3 $), twelve addressable LEDs (1 to 1.4 $), the two ribbon connectors (0.45 $),
   two spring contacts on the speaker's pads, a 4.0 × 1.7 mm barrel socket (Hroparts DC-098-165A,
   LCSC C129001, 0.25 $), a 12 V to 5 V converter and a 3.3 V regulator, level translators, a USB-C
   socket to flash it, some fifty passives. The display's drivers are on its flex: nothing to add.
@@ -429,6 +586,9 @@ not a saving.
 
 Tools were missing on 2026-11-15: no multimeter, no logic analyzer.
 
+**First, with no tool**: each unit's Fire OS build, in the Alexa app, which decides whether
+[the rooted route](#amazons-board-rooted-a-route-without-a-new-board) is open to it.
+
 ### The caliper
 
 A digital caliper is at hand, without its battery. Its beam is graduated in millimetres, and the
@@ -443,9 +603,12 @@ photos taken at an angle. With a battery the caliper reads to 0.01 mm, and none 
    unnamed contacts, and the voltages: 1.8 V logic or 3.3 V. With a multimeter, by continuity from
    the cable to the AK5704's pins, whose roles its datasheet gives, and by voltage on the running
    device. A logic analyzer on the running device would show `U1` at 0x08 and the converter at 0x10
-   on the bus, and the settings Amazon writes to it.
+   on the bus, and the settings Amazon writes to it. One continuity check besides, from contact 23
+   to the TSL2540's supply pin: it decides whether this board's bus may run at 3.3 V.
 2. **The display's cable**: which of the 10 contacts is the I2C bus (it should answer at 0x30, 0x32
-   and 0x33), the enable, the fault line, the supply and its voltage. Probed while it runs.
+   and 0x33, or 0x34, 0x37 and 0x35 for Awinic drivers), the enable, the switched LED supply, the
+   drivers' own supply if it is another, and the voltages. Probed while it runs. Ask paolofaz
+   first (see [Prior work](#prior-work-searched-on-2026-11-15)).
 3. **The power socket's polarity**, read on the label: measure it once before powering a board of
    ours.
 4. **The speaker's impedance**: across its two pads.
@@ -455,8 +618,19 @@ photos taken at an angle. With a battery the caliper reads to 0.01 mm, and none 
 6. **The white ring**: its thickness and what it is made of. Soft and glued, it may not come off
    whole: a new board needs it moved over, or another cut to its shape.
 7. **The room between the board's connector face and the chassis**, at the centre and towards the
-   edge, with the caliper: whether a 3.1 mm module and every other part can go on that face.
-8. `U6`'s three characters, if the accelerometer is to be used.
+   edge, with the caliper's depth rod: whether a 3.1 mm module and every other part can go on that
+   face. The room is not one height: the chassis is cast in relief to Amazon's parts
+   ([photo](photos/main-board-lifted.jpg)), a pocket for the power socket, a flat that presses a
+   thermal pad on the large shield. That shield covers about 31 × 23 mm (on the scaled photo),
+   where an ESP32-S3-WROOM-1 (18 × 25.5 mm) fits: under the pad, if the shield and the pad stand
+   3.1 mm, is the module's likeliest place (**inferred**). Its antenna then lies inside the
+   board, against the chassis' metal, which esphome-dot's open question (« can an ESP32 module be
+   used, or does RF need a design of our own? ») is about. Amazon printed its two antennas at the
+   left and right edges, at mid-height (the bare green zones on the photo): a module's antenna
+   placed over one of them would sit where Amazon found room for radio.
+8. `U6`'s model, if the accelerometer is to be used: its identity register, once a board talks to
+   it (see [`U6`](#microphone-and-button-board-kept)).
+9. `VR1`'s output, the microphones on and off.
 
 ## Sources
 
@@ -489,4 +663,28 @@ photos taken at an angle. With a battery the caliper reads to 0.01 mm, and none 
   a 4.0 × 1.7 mm socket
 - ESPHome, [tas58xx](https://esphome.io/components/audio_dac/tas58xx/)
 - [Turning an old Echo Dot into a local voice assistant](https://dev.to/adamjrg/turning-an-old-echo-dot-into-a-local-voice-assistant-1nlb),
-  for which models have an exploit
+  for which models had an exploit before November 2026
+- Gamer92000, [firebreak's cannoli guide](https://github.com/Gamer92000/firebreak/blob/main/docs/cannoli.md)
+  and [echo-dot-assist's cannoli page](https://github.com/Gamer92000/echo-dot-assist/blob/main/devices/cannoli/README.md);
+  [issue 253](https://github.com/Gamer92000/echo-dot-assist/issues/253), the model with clock
+- HuskerMinion, [TECHO5 Dot](https://github.com/HuskerMinion/techo5-dot), its
+  [cannoli hardware notes](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/hardware-cannoli.md)
+  and [issue 105](https://github.com/HuskerMinion/techo5-dot/issues/105), build 8888
+- FTVDB, [the model with clock's firmware history](https://ftvdb.com/echo/firmware/com.amazon.cheesecake.android.os/)
+- [esphome-dot issue 1](https://github.com/gcormier/esphome-dot/issues/1), the display
+- Roy Meissner, [Onju Voice's resource investigation](https://github.com/rmeissn/onju-voice-esphome/blob/main/docs/RESOURCE_INVESTIGATION.md),
+  echo cancellation on an ESP32-S3
+- Datasheets: ams [TSL2540](https://look.ams-osram.com/m/d83ec5eb2896cf6/original/TSL2540-DS000564.pdf),
+  TI [TLV320ADC5140](https://www.ti.com/lit/ds/symlink/tlv320adc5140.pdf),
+  [TMP108](https://www.ti.com/lit/ds/symlink/tmp108.pdf), [LP5036](https://www.ti.com/lit/ds/symlink/lp5036.pdf),
+  Lumissil [IS31FL3246](https://www.lumissil.com/assets/pdf/core/IS31FL3246_DS.pdf), Awinic AW21036
+  (V1.0, on LCSC), Espressif [ESP32-S3](https://www.espressif.com/sites/default/files/documentation/esp32-s3_datasheet_en.pdf)
+  and [ESP32-S3-WROOM-1](https://www.espressif.com/sites/default/files/documentation/esp32-s3-wroom-1_wroom-1u_datasheet_en.pdf),
+  TI [TPS25200](https://www.ti.com/lit/ds/symlink/tps25200.pdf)
+- TI, [part marking lookup](https://www.ti.com/packaging/docs/partlookup.tsp?partmarking=SKB) for `SKB`
+- ST's forum on its accelerometers' markings:
+  [LIS2DW12](https://community.st.com/t5/mems-sensors/lis2dw12tr-please-confirm-the-body-marking-of-the-mems/td-p/138758),
+  [LIS2DH12](https://community.st.com/t5/mems-sensors/lis2dh12tr-what-is-the-meaning-of-chip-marking-it-is-not-showing/td-p/286946)
+- DigiKey's forum on Richtek's markings, [RT9069](https://forum.digikey.com/t/marking-for-rt9069-33gb/68875)
+- Molex [502598 drawing](https://datasheet.lcsc.com/datasheet/pdf/f89d33393475c5ffd65e5961a4f3caab.pdf?productCode=C3168400),
+  Hirose [FH35C](https://www.lcsc.com/datasheet/lcsc_datasheet_2304140030_HRS-Hirose-FH35C-25S-0-3SHW-50_C424661.pdf)
