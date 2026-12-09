@@ -394,6 +394,31 @@ class TestResolveAllEntities(unittest.TestCase):
                     self.client.resolve_all_entities(name, room="Extérieur", domain_hints=self.TURN_OFF), [eid]
                 )
 
+    def test_names_joined_in_one_are_each_meant(self):
+        """« Les lumières de la salle de bain de Zoé » came as `Douche, Lavabo`, and one light of two went off (AD-125)."""
+        for area, room in (("sdb_zoe", "Salle de bain Zoé"), ("sdb_invites", "Salle de bain invités")):
+            self.client.areas[area] = room
+            self.add(f"light.{area}_douche", "Douche", area)
+            self.add(f"light.{area}_lavabo", "Lavabo", area)
+        douche, lavabo = "light.sdb_zoe_douche", "light.sdb_zoe_lavabo"
+
+        def resolve(name, room="Salle de bain Zoé"):
+            return self.client.resolve_all_entities(name, room=room, domain_hints=self.TURN_OFF)
+
+        for name in ("Douche, Lavabo", "Douche et Lavabo", "Lumière Lavabo, Douche", "Lumières douche et lavabo"):
+            with self.subTest(name=name):
+                self.assertCountEqual(resolve(name), [douche, lavabo])
+        self.assertEqual(resolve("Lavabo, Douche, lavabo,"), [lavabo, douche])  # in order, each once
+        # A device so named whole is that one alone
+        self.add("light.sdb_invites_miroir", "Miroir et lavabo", "sdb_invites")
+        self.assertEqual(resolve("Miroir et lavabo", "Salle de bain invités"), ["light.sdb_invites_miroir"])
+        # A generic word, then rooms: both rooms' lights, as before
+        for area in ("salon", "cuisine"):
+            self.client.areas[area] = area.capitalize()
+            self.add(f"light.{area}", "Plafonnier", area)
+        lights = self.client.resolve_all_entities("Lumières du salon et de la cuisine", domain_hints=self.TURN_OFF)
+        self.assertCountEqual(lights, ["light.salon", "light.cuisine"])
+
     def test_an_exact_name_is_that_light_alone(self):
         self.client.areas["terrasse"] = "Terrasse"
         self.add("light.spots", "Spots", "terrasse")
@@ -4104,6 +4129,16 @@ class TestLLMLoop(unittest.IsolatedAsyncioTestCase):
             self.server.new_request()
             await self.ask(dry_run=True, text=text)
             self.assertIn(result, self.server._last_tool_calls[0]["result"])
+
+    async def test_dry_run_says_the_devices_a_call_reaches(self):
+        """« OK » did not say that `Douche, Lavabo` reached one light of two (AD-125); a call refused reaches none."""
+        self.server.ha_client = make_client()
+        for room, devices in (("Chambre Charlie", ["light.plafonnier_charlie"]), ("partout", None)):
+            off = {"name": "turn_off", "arguments": json.dumps({"entity": "Plafonnier", "room": room})}
+            self.replies[0]["tool_calls"][0]["function"] = off
+            self.server.new_request()
+            await self.ask(dry_run=True, text="éteins le plafonnier")
+            self.assertEqual(self.server._last_tool_calls[0].get("devices"), devices, room)
 
     async def test_heating_on_is_auto(self):
         """« allume le chauffage » set Confort 10 of 10 as the prompt grew (AD-082); a mode said is kept."""

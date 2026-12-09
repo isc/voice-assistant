@@ -1575,7 +1575,7 @@ class VoiceAssistantServer:
             return f"Fonction {function_name} inconnue"
         domains = self._DEVICE_DOMAINS[function_name]
 
-        entity_ids = self.ha_client.resolve_all_entities(entity_name, room=room, domain_hints=domains)
+        entity_ids = self._devices_reached(function_name, arguments)
         if not entity_ids:
             # « ferme les volets » with no room HA knows (none said, or « parcourt »): not one of them at random
             asks_room = self.ha_client.needs_room(entity_name) and not self.ha_client.knows_room(room)
@@ -1707,6 +1707,16 @@ class VoiceAssistantServer:
         if function_name in self._HOME_DEVICE_TOOLS:
             return HOME_DEVICES[self._DEVICE_DOMAINS[function_name][0]][0]
         return arguments.get("entity", "")
+
+    def _devices_reached(self, function_name: str, arguments: dict) -> list[str]:
+        """The devices a device tool's call acts on, at the home it names, as execute_function finds them."""
+        client = self.ha_client
+        if function_name in self._ANY_HOME and (named := self._home_named(arguments)):
+            client, arguments = named[0].ha_client, named[1]
+        if not client:
+            return []
+        entity = self._entity_said(function_name, arguments)
+        return client.resolve_all_entities(entity, arguments.get("room"), self._DEVICE_DOMAINS[function_name])
 
     async def _open_building_door(self) -> str:
         """This home's building door released, at any time, from the satellite as from the web app, no tap to confirm:
@@ -2597,7 +2607,10 @@ class VoiceAssistantServer:
                     tc_entry["result"] = f"Fonction {function_name} non disponible"
                     return tc_entry, tc_entry["result"]
                 if dry_run:
-                    tc_entry["result"] = self._refused(function_name, function_args) or "OK"
+                    tc_entry["result"] = (refused := self._refused(function_name, function_args)) or "OK"
+                    if function_name in self._DEVICE_DOMAINS and not refused:  # what « OK » does not say (AD-125)
+                        with contextlib.suppress(TypeError, AttributeError):  # an entity not a string: none
+                            tc_entry["devices"] = self._devices_reached(function_name, function_args)
                     return tc_entry, tc_entry["result"]
                 result = await self._run_call(tc_entry)
                 if "error" not in tc_entry:
@@ -2982,10 +2995,7 @@ class VoiceAssistantServer:
             if home is not self.site:
                 return await self._at(home, self._call_in_effect(function_name, arguments, state))
         if function_name in self._DEVICE_DOMAINS:
-            domains = self._DEVICE_DOMAINS[function_name]
-            ids = self.ha_client.resolve_all_entities(
-                self._entity_said(function_name, arguments), arguments.get("room"), domains
-            )
+            ids = self._devices_reached(function_name, arguments)
             found = await asyncio.gather(*map(state, ids))
             return bool(ids) and all(st and _device_in_effect(function_name, arguments, st) for st in found)
         if not (target := self._resolve_media_target(arguments.get("room"))):

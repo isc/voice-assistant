@@ -633,6 +633,7 @@ CHARRAS_TEMPERATURES = sensors(
     ("sensor.escalier_temperature", "Escalier temperature", "19.3", "°C"),
 )
 TERRACE_ON = {"light.lumiere_terrasse_sejour": "on", "light.lumiere_terrasse_parents": "on"}
+ZOE_BATHROOM_ON = {"light.salle_de_bain_zoe_douche": "on", "light.salle_de_bain_zoe_lavabo": "on"}
 # Paris's living room, kitchen and bar, one HA room
 PARIS_LIVING_LIGHTS = (
     "light.dimmer_2_12", "light.dimmer_2_13", "light.dimmer_2_7", "light.dimmer_2_4",  # spots, sink, bar, sconces
@@ -740,6 +741,13 @@ SCENARIOS = [
     ]),
     ("AD-096 the parents' terrace light alone", "paris", TERRACE_ON, [
         ("Éteins la lumière de la terrasse côté chambre parentale.", turns_off("light.lumiere_terrasse_parents"), {}),
+    ]),
+    # gemma named Zoé's bathroom lights in one call, `Douche, Lavabo`, which turned off one of two (AD-125)
+    ("AD-125 les lumières de la salle de bain de Zoé", "paris", ZOE_BATHROOM_ON, [
+        ("Éteins les lumières de la salle de bain de Zoé.", turns_off(*ZOE_BATHROOM_ON), {}),
+    ]),
+    ("AD-125 la salle de bain de Zoé", "paris", ZOE_BATHROOM_ON, [
+        ("Éteins la salle de bain de Zoé.", turns_off(*ZOE_BATHROOM_ON), {}),
     ]),
     # « température intérieure » searched, the upstairs corridor's sensor named « Capteur Temperature sensor »: the
     # stairs' 19.3 °C was said to be upstairs (2026-10-31). Renamed in HA « Couloir étage température » (AD-097)

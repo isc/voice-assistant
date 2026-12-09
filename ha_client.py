@@ -187,8 +187,8 @@ def _group_rooms(room: str) -> Optional[list[str]]:
 for _name in [name for name in ROOM_GROUPS if is_whole_house(name)]:
     del ROOM_GROUPS[_name]
 
-# « la cuisine et le salon », « cuisine, salon »
-_ROOM_LIST = re.compile(r",|\bet\b|&|\+", re.IGNORECASE)
+# Several said in one: « la cuisine et le salon », « cuisine, salon »; devices too, « Douche, Lavabo » (AD-125)
+_LIST = re.compile(r",|\bet\b|&|\+", re.IGNORECASE)
 
 
 def rooms_named(room: str, known: list[str]) -> tuple[list[str], list[str]]:
@@ -197,7 +197,7 @@ def rooms_named(room: str, known: list[str]) -> tuple[list[str], list[str]]:
     _area_matches finds: « chambre » is every bedroom, « salle de bain de Zoé » the one bathroom the robot knows."""
     known_norm = {name: normalize(name) for name in known}
     found, unknown = [], []
-    for part in _ROOM_LIST.split(room):
+    for part in _LIST.split(room):
         for said in _group_rooms(part) or [part]:
             if not (norm := normalize(said)):
                 continue
@@ -750,12 +750,20 @@ class HAClient:
         self, name: str, room: str | None = None, domain_hints: list[str] | None = None
     ) -> list[str]:
         """Resolve entity name, expanding room groups and generic names into multiple entity_ids."""
-        # « lumière du salon » with no room: a generic word, then where
+        # « lumière du salon » with no room: a generic word, then where (« du salon et de la cuisine »: both)
         words = normalize(name).split()
         if not room and len(words) > 1 and words[0] in self._GENERIC_NAMES:
             name, room = words[0], " ".join(words[1:])
+        # Several names in one, each a device of the same room: gemma sent « éteins les lumières de la salle de bain de
+        # Zoé » as `Douche, Lavabo` 2 times of 5, read whole, and one light of two went off (AD-125). A device so named
+        # whole stays that one; none is at either home
+        whole = normalize(name)
+        parts = [part.strip() for part in _LIST.split(name) if normalize(part)]
+        if len(parts) > 1 and not any(normalize(info["friendly_name"]) == whole for info in self.entities.values()):
+            found = (eid for part in parts for eid in self.resolve_all_entities(part, room, domain_hints))
+            return list(dict.fromkeys(found))
         # Generic name (e.g. "volet" -> all shutters in the room), with its cover sub-kind
-        target_domain, generic_kind = self._GENERIC_NAMES.get(normalize(name), (None, None))
+        target_domain, generic_kind = self._GENERIC_NAMES.get(whole, (None, None))
         # A home's alarm or vacuum is never in the room said: the vacuum's is where it cleans (AD-107)
         if target_domain in HOME_DEVICES or (target_domain in self._HOME_WIDE and not room):
             room = "tout"

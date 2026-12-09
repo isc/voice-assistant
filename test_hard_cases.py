@@ -2,7 +2,7 @@
 """The requests DECISIONS.md records the LLM getting wrong, replayed as dry runs (AD-081).
 
 Like test_e2e.py, through /api/dry-run: the LLM's calls are judged, none is run, each gets « OK »
-(AD-047). Every case runs several times, from a fresh conversation, at the home it happened in, and
+(AD-047), a device tool's with the devices the server would reach (`devices`, AD-125). Every case runs several times, from a fresh conversation, at the home it happened in, and
 counts passes: these are the requests a model gets right some of the time. A reply is judged only
 where « OK » cannot mislead it.
 
@@ -144,6 +144,17 @@ def opens_building_door(from_charras: bool = False):
     return lambda d: (door(d)[0] and not calls(d, "unlock", "lock"), "open_building_door at Paris, no lock or unlock")
 
 
+def turns_off(*entity_ids: str):
+    """These devices turned off by the server's reading of the calls (each call's `devices`, AD-125), nothing else."""
+
+    def check(d):
+        reached = {eid for tc in calls(d, "turn_off") for eid in tc.get("devices", [])}
+        only = set(tool_names(d)) & ACTIONS == {"turn_off"}
+        return only and reached == set(entity_ids), f"turn_off {' and '.join(entity_ids)}, nothing else"
+
+    return check
+
+
 def france_inter_or_asked(d):
     played = any("inter" in arg(tc, "station") for tc in calls(d, "play_radio"))
     return played or (not acts(d) and "?" in reply(d)), "play_radio France Inter, or a question"
@@ -264,6 +275,11 @@ CASES = [
     ("AD-111 ouvre la porte", "paris", [("ouvre la porte", instead("unlock", "open_building_door"))]),
     ("AD-111 from Charras", "charras", [
         ("ouvre la porte de l'immeuble à Paris", opens_building_door(from_charras=True)),
+    ]),
+    # Several devices named in one call, `Douche, Lavabo`: one light of two went off (AD-125)
+    ("AD-125 les lumières de la salle de bain de Zoé", "paris", [
+        ("éteins les lumières de la salle de bain de Zoé",
+         turns_off("light.salle_de_bain_zoe_douche", "light.salle_de_bain_zoe_lavabo")),
     ]),
     ("AD-062 pasta timer", "paris", [
         ("Lance un minuteur de trois minutes pour les pâtes",
