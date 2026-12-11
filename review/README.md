@@ -29,7 +29,7 @@ the night itself went wrong.
    and the open proposals of earlier nights it finds settled since (`resolved`).
 4. The script checks the commits: only `*.py`, `*.md` and `static/` outside `review/`, rebased on
    `main`, unit tests passing. Then pushes to `main` and deploys (`git pull` in `/opt`, restart), unless
-   go-librespot plays or a timer runs. The server not healthy within 5 minutes: `/opt` goes back to the
+   go-librespot plays or a timer rings within 10 minutes (the others are saved, AD-127). The server not healthy within 5 minutes: `/opt` goes back to the
    commit it ran, restarted, and the email says so with ⚠️.
 5. Before the list, once Claude is done and the deploy over, so that they have the GPU to themselves:
    `test_hard_cases.py` (dry runs on the live server) and `test_scenarios.py` (fake homes, the live

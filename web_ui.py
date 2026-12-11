@@ -647,10 +647,13 @@ def setup_routes(app, server):
 
         required_ok = stt_ready and tts_ready and llm_ready and ha_ready
         status = "ok" if required_ok and components["stt"]["device"] == "cuda" else "degraded"
+        timers = [timer for site in server.sites for timer in site.timer_manager.timers.values()]
         body = {
             "status": status,
             "components": components,
-            "timers": sum(home["timers"] for home in sites.values()),
+            "timers": len(timers),
+            # Seconds to the next ring: a restart is held back only then, the timers saved (AD-127)
+            "next_timer": min((timer.seconds_left for timer in timers), default=None),
             "sites": sites,
         }
         return web.json_response(body, status=200 if required_ok else 503)

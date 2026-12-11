@@ -24,6 +24,7 @@ import tempfile
 import time
 import unittest
 import wave
+from collections import defaultdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -183,6 +184,7 @@ def make_server(env=None):
     server._tool_semaphore = asyncio.Semaphore(4)
     server._background_tasks = set()
     server._offers = {}
+    server._satellite_up = defaultdict(asyncio.Event)
     server.recording_task = None
     server.immich = None
     server.warm_llm = MagicMock()  # no LLM to warm; deleted for the real one
@@ -5533,6 +5535,78 @@ class TestTimers(unittest.IsolatedAsyncioTestCase):
         self.assertRegex(said, r"^Alarme programmée pour (aujourd'hui|demain) \(\w+ \d+ \w+\) à 07:30$")
 
 
+class TestTimersSurviveARestart(unittest.IsolatedAsyncioTestCase):
+    """Saved at each change, armed again at start: a deploy or charras's reboot at 4:06 dropped them (AD-127)."""
+
+    async def asyncSetUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "timers.json"
+        self.server = self.restarted()
+
+    def restarted(self):
+        """A server started anew, its timers file the same."""
+        server = make_server({"SITES": "paris,charras", "PARIS_ESP_HOST": "voice.local"})
+        server._keep_timers(self.path)
+        for site in server.sites:
+            self.addCleanup(site.timer_manager.cancel_all)
+        server.push = MagicMock(send=AsyncMock(return_value=True))
+        server._announce_timer_finished = AsyncMock()
+        return server
+
+    def saved(self):
+        return json.loads(self.path.read_text())
+
+    async def test_saved_at_each_change_and_armed_again(self):
+        server = self.server
+        server.new_request("phone42")
+        await server.execute_function("set_alarm", {"time": "7h", "label": "réveil"})
+        await server.execute_function("set_timer", {"duration_minutes": 5, "label": "pâtes"})
+        self.assertEqual([t["name"] for t in self.saved()["paris"]], ["réveil", "pâtes"])
+        self.assertEqual(self.saved()["charras"], [])
+        await server.execute_function("cancel_timer", {"label": "pâtes"})
+        self.assertEqual([t["name"] for t in self.saved()["paris"]], ["réveil"])
+        (alarm,) = server.timer_manager.get_timers("phone42")
+
+        again = self.restarted()
+        again._restore_timers()
+        (restored,) = again.site_named("paris").timer_manager.get_timers("phone42")
+        kept = (restored.id, restored.fire_at, restored.target_time, restored.client)
+        self.assertEqual(kept, (alarm.id, alarm.fire_at, "07:00", "phone42"))
+        self.assertTrue(restored.is_alarm and restored.satellite)
+        self.assertEqual(again.site_named("charras").timer_manager.get_timers(), [])
+
+    async def test_due_during_the_restart_rings_once_its_satellite_is_back(self):
+        """The 4:06 reboot took a minute: an alarm due then rings at start, on the satellite once connected."""
+        now = time.time()
+        due = {"id": "a1", "name": "réveil", "total_seconds": 3600, "fire_at": now - 60, "is_alarm": True,
+               "target_time": "07:00", "client": "phone42", "satellite": True}  # fmt: skip
+        too_late = {**due, "id": "a2", "fire_at": now - 3600}
+        self.path.write_text(json.dumps({"paris": [due, too_late]}))
+        server = self.server
+        with self.assertLogs(level="WARNING") as logs:
+            server._restore_timers()
+        self.assertIn("due 60 min ago: dropped", "\n".join(logs.output))
+        self.assertEqual(self.saved()["paris"], [{**due, "is_active": True}])
+        await asyncio.sleep(0.05)
+        server.push.send.assert_awaited_once()  # the phone at once
+        server._announce_timer_finished.assert_not_awaited()  # the satellite not connected yet
+        self.assertEqual(self.saved()["paris"], [])  # rung: not again at the next start
+        esp = MagicMock()
+        server.devices["paris"] = esp
+        server._satellite_up["paris"].set()  # as on_connect does
+        await asyncio.sleep(0)
+        ring = "Il est 07:00, c'est l'heure : réveil !"
+        server._announce_timer_finished.assert_awaited_once_with(esp, ring, server.sites[0])
+
+    async def test_nothing_saved_or_unreadable(self):
+        self.server._restore_timers()  # no file: nothing
+        self.path.write_text("{")
+        with self.assertLogs(level="WARNING"):
+            self.server._restore_timers()
+        self.assertEqual(self.server.timer_manager.get_timers(), [])
+
+
 class FakePushService:
     """aiohttp.ClientSession as push.py uses it, answering every post with `status`."""
 
@@ -6401,6 +6475,14 @@ class TestModelsOnTheCPU(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(body["components"]["stt"]["device"], "cpu")
             server.stt.device = "cuda"  # the TTS on the CPU, as always (AD-103)
             self.assertEqual((await (await client.get("/health")).json())["status"], "ok")
+            self.assertEqual((body["timers"], body["next_timer"]), (0, None))
+            # When the next one rings, which the nightly review holds a restart back for, the others saved (AD-127)
+            server.new_request(None)
+            for minutes in (60, 5):
+                await server.execute_function("set_timer", {"duration_minutes": minutes})
+            self.addCleanup(server.timer_manager.cancel_all)
+            body = await (await client.get("/health")).json()
+            self.assertEqual((body["timers"], body["next_timer"] // 60), (2, 4))
 
 
 class TestModelKeptLoaded(unittest.IsolatedAsyncioTestCase):
@@ -6706,6 +6788,7 @@ class TestCalendarAtStartup(unittest.IsolatedAsyncioTestCase):
             patch.object(server, "init_spotify", AsyncMock()),
             patch.object(server, "start_http_server", AsyncMock()) as start_http_server,
             patch.object(server, "_recover_media_target", MagicMock()),
+            patch.object(server, "_restore_timers", MagicMock()),
             patch.object(server, "connect_to_device", AsyncMock()) as connect_to_device,
             patch("voice_server._HA_REFRESH_SECONDS", 0),
         ):

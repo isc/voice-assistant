@@ -5,7 +5,7 @@ import contextlib
 import logging
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timedelta
 from typing import Callable, Coroutine
 
@@ -42,11 +42,22 @@ class Timer:
         return max(0, int(self.fire_at - time.time()))
 
 
+# What a timer is saved with (AD-127): all but its task
+_SAVED = [f.name for f in fields(Timer) if f.name != "task"]
+
+
+def saved(timer: Timer) -> dict:
+    """The timer as saved, which Timer(**saved) arms again after a restart (AD-127)."""
+    return {name: getattr(timer, name) for name in _SAVED}
+
+
 class TimerManager:
     """Manages in-memory timers with asyncio scheduling."""
 
     def __init__(self):
         self.timers: dict[str, Timer] = {}
+        # Called after each change: the server saves the timers, armed again at its next start (AD-127)
+        self.on_change: Callable[[], None] = lambda: None
 
     def start_timer(
         self,
@@ -55,20 +66,21 @@ class TimerManager:
         on_event: TimerCallback,
         client: str | None = None,
         satellite: bool = True,
+        **alarm,
     ) -> Timer:
-        """Create and start a new timer. Fires STARTED event immediately."""
-        timer_id = uuid.uuid4().hex[:8]
-        timer = Timer(
-            id=timer_id,
-            name=name,
-            total_seconds=total_seconds,
-            fire_at=time.time() + total_seconds,
-            client=client,
-            satellite=satellite,
-        )
-        self.timers[timer_id] = timer
+        """Create and start a new timer (an alarm's `is_alarm` and `target_time` with it). Fires STARTED event
+        immediately."""
+        fire_at = time.time() + total_seconds
+        owners = {"client": client, "satellite": satellite}
+        timer = Timer(uuid.uuid4().hex[:8], name, total_seconds, fire_at, **owners, **alarm)
+        logger.info(f"Timer started: id={timer.id} name={name} duration={total_seconds}s")
+        return self.arm(timer, on_event)
+
+    def arm(self, timer: Timer, on_event: TimerCallback) -> Timer:
+        """Run a timer: a new one, or one saved before a restart (AD-127)."""
+        self.timers[timer.id] = timer
         timer.task = asyncio.create_task(self._run_timer(timer, on_event))
-        logger.info(f"Timer started: id={timer_id} name={name} duration={total_seconds}s")
+        self.on_change()
         return timer
 
     def start_alarm(
@@ -90,10 +102,8 @@ class TimerManager:
         total_seconds = int(target.timestamp() - time.time())
         target_time_str = f"{hour:02d}:{minute:02d}"
         logger.info(f"Alarm for {target_time_str} -> {total_seconds}s from now")
-        timer = self.start_timer(total_seconds, name, on_event, client=client, satellite=satellite)
-        timer.is_alarm = True
-        timer.target_time = target_time_str
-        return timer
+        alarm = {"is_alarm": True, "target_time": target_time_str}
+        return self.start_timer(total_seconds, name, on_event, client=client, satellite=satellite, **alarm)
 
     def cancel_timer(self, timer_id: str) -> Timer | None:
         """Cancel an active timer by ID (a spoken one: `matching`). Returns the cancelled timer or None."""
@@ -103,6 +113,7 @@ class TimerManager:
             if timer.task and not timer.task.done():
                 timer.task.cancel()
             del self.timers[timer.id]
+            self.on_change()
             logger.info(f"Timer cancelled: id={timer.id} name={timer.name}")
             return timer
         return None
@@ -134,7 +145,7 @@ class TimerManager:
         )
 
     def cancel_all(self):
-        """Cancel all active timers (cleanup on shutdown)."""
+        """Cancel all active timers, the saved ones left as they are (AD-127)."""
         for timer in list(self.timers.values()):
             timer.is_active = False
             if timer.task and not timer.task.done():
@@ -151,8 +162,10 @@ class TimerManager:
 
             if timer.is_active:
                 timer.is_active = False
-                await on_event(VoiceAssistantTimerEventType.VOICE_ASSISTANT_TIMER_FINISHED, timer)
+                # Gone before it is rung, which may wait for the satellite: a restart then does not ring it twice
                 self.timers.pop(timer.id, None)
+                self.on_change()
+                await on_event(VoiceAssistantTimerEventType.VOICE_ASSISTANT_TIMER_FINISHED, timer)
                 logger.info(f"Timer finished: id={timer.id} name={timer.name}")
 
         except asyncio.CancelledError:

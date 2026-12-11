@@ -18,6 +18,7 @@ import socket
 import sys
 import tempfile
 import time
+from collections import defaultdict
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
@@ -35,6 +36,7 @@ from aioesphomeapi import (
     MediaPlayerInfo,
     MediaPlayerState,
     VoiceAssistantEventType,
+    VoiceAssistantTimerEventType,
 )
 from aioesphomeapi.core import TimeoutAPIError
 from aioesphomeapi.reconnect_logic import ReconnectLogic
@@ -68,8 +70,9 @@ from push import Push
 from recordings import Recordings
 from sites import Conversation, Site, load_sites, site_at_address
 from spotify import CONTROLS, Spotify, SpotifyError, SpotifyNotConnected, SpotifySearchError
-from timer import Timer
+from timer import Timer, saved
 from vad import MAX_SECONDS, WAIT_FOR_FOLLOW_UP, WAIT_FOR_SPEECH, SpeechEnd, Transcribed, quiet_speech
+from web_ui import write_private
 
 logger = logging.getLogger(__name__)
 
@@ -238,6 +241,9 @@ _REDOABLE = {
     "open_building_door",
 }  # fmt: skip
 
+
+# A timer due more than this long ago is not rung, its satellite away or the server down then (AD-127)
+_TOO_LATE = 15 * 60
 
 # Calls each of which acts again, never given an earlier one's result this turn: a cancel cancels another timer, and
 # « supprime les rappels », one call a round, cancelled one alarm of six (2026-12-11, AD-126)
@@ -509,6 +515,9 @@ class VoiceAssistantServer:
     def __init__(self):
         self.llm_config = (LLM_API_KEY, LLM_MODEL, LLM_URL)  # for /health
         self.sites: list[Site] = load_sites()
+        self._keep_timers(Path(__file__).parent / "timers.json")
+        # Site name -> set while its satellite is connected: a timer that rings meanwhile waits for it (AD-127)
+        self._satellite_up: Dict[str, asyncio.Event] = defaultdict(asyncio.Event)
         # Whose satellite holds the recording, VAD and pipeline state below: one conversation at a
         # time. Also the site served by a task that names none, such as an untagged web request.
         self._voice_site = self.sites[0]
@@ -654,6 +663,7 @@ class VoiceAssistantServer:
         self._llm_check_task = asyncio.create_task(self._keep_llm_resident())
         await self.start_http_server()
         self._recover_media_target()
+        self._restore_timers()
         for site in self.sites:
             if site.esp_host:
                 await self.connect_to_device(site)
@@ -863,11 +873,16 @@ class VoiceAssistantServer:
             await self._discover_device_entities(api, site)
             api.subscribe_states(partial(self._on_satellite_state, site))
             await self.setup_voice_assistant(api, site)
+            # Its timers' countdowns on the ring, which a restart of the satellite or of the server lost (AD-127)
+            for timer in site.timer_manager.get_timers():
+                await self._handle_timer_event(site, VoiceAssistantTimerEventType.VOICE_ASSISTANT_TIMER_STARTED, timer)
+            self._satellite_up[site.name].set()
 
         async def on_disconnect(expected_disconnect: bool) -> None:
             reason = "expected" if expected_disconnect else "unexpected"
             logger.warning(f"Site {site.label}: ESP {host} disconnected ({reason}), will reconnect automatically")
             self.devices.pop(site.name, None)
+            self._satellite_up[site.name].clear()
             # A recording cut short would hold the voice state, refusing the other site for 30 s
             if site is self._voice_site and self.is_recording:
                 self._end_recording()
@@ -2432,10 +2447,65 @@ class VoiceAssistantServer:
         )
         return {"on_event": partial(self._handle_timer_event, self.site), "client": self._client, "satellite": not away}
 
+    def _keep_timers(self, path: Path) -> None:
+        """Timers survive a restart: saved in `path` at each change, armed again at start (AD-127)."""
+        self._timers_path = path
+        for site in self.sites:
+            site.timer_manager.on_change = self._save_timers
+
+    def _save_timers(self) -> None:
+        """Every site's timers, armed again at the next start (AD-127)."""
+        timers = {site.name: list(map(saved, site.timer_manager.timers.values())) for site in self.sites}
+        try:
+            write_private(self._timers_path, json.dumps(timers, ensure_ascii=False, indent=1))
+        except OSError as e:
+            logger.warning(f"Failed to save timers: {e}")
+
+    def _restore_timers(self) -> None:
+        """The timers saved before a restart, armed again: one due while the server was down rings at once, unless
+        it is more than a quarter of an hour late (AD-127)."""
+        try:
+            sites = json.loads(self._timers_path.read_text())
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as e:
+            logger.warning(f"Timers unreadable, none restored: {e}")
+            return
+        for site in self.sites:
+            for data in sites.get(site.name, []):
+                try:
+                    timer = Timer(**data)
+                except TypeError as e:
+                    logger.warning(f"Saved timer unreadable, dropped: {data}: {e}")
+                    continue
+                late = time.time() - timer.fire_at
+                if late > _TOO_LATE:
+                    logger.warning(f"Site {site.label}: {_describe_timer(timer)}, due {late / 60:.0f} min ago: dropped")
+                    continue
+                site.timer_manager.arm(timer, partial(self._handle_timer_event, site))
+                logger.info(f"Site {site.label}: restored {_describe_timer(timer)}, {timer.seconds_left}s left")
+        self._save_timers()  # without those dropped
+
+    async def _satellite_back(self, site: Site, timer: Timer) -> Optional[APIClient]:
+        """The site's satellite, waited for while it connects, as long as `timer` may still ring: one due during
+        a restart rings at start, before it has (AD-127). None at once for a site without one."""
+        if site.esp_host:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._satellite_up[site.name].wait(), timer.fire_at + _TOO_LATE - time.time())
+        return self.devices.get(site.name)
+
     async def _handle_timer_event(self, site: Site, event_type, timer):
         """Forward timer events to the satellite of the site the timer was set at, unless it is a phone's
         alone. On FINISHED, announce it there, and push it to the browser that set it (AD-070)."""
         api = self.devices.get(site.name) if timer.satellite else None
+        finished = event_type == VoiceAssistantTimerEventType.VOICE_ASSISTANT_TIMER_FINISHED
+        if finished:
+            text = _timer_finished_text(timer)
+            if timer.client:
+                message = {"title": "Alarme" if timer.is_alarm else "Minuteur", "body": text, "tag": timer.id}
+                self._in_background(self.push.send(timer.client, message))
+            if timer.satellite and not api:
+                api = await self._satellite_back(site, timer)
         if api:
             try:
                 api.send_voice_assistant_timer_event(
@@ -2448,24 +2518,13 @@ class VoiceAssistantServer:
                 )
             except Exception as e:
                 logger.warning(f"Failed to send timer event to ESP: {e}")
-
-        from aioesphomeapi import VoiceAssistantTimerEventType
-
-        if event_type != VoiceAssistantTimerEventType.VOICE_ASSISTANT_TIMER_FINISHED:
-            return
-        text = _timer_finished_text(timer)
-        if timer.client:
-            message = {"title": "Alarme" if timer.is_alarm else "Minuteur", "body": text, "tag": timer.id}
-            self._in_background(self.push.send(timer.client, message))
-        if api:
+        if finished and api:
             await self._announce_timer_finished(api, text, site)
 
     async def cancel_timer(self, timer_id: str) -> Optional[Timer]:
         """Cancel a timer of this site by id, and its satellite's countdown."""
         timer = self.timer_manager.cancel_timer(timer_id)
         if timer:
-            from aioesphomeapi import VoiceAssistantTimerEventType
-
             cancelled = VoiceAssistantTimerEventType.VOICE_ASSISTANT_TIMER_CANCELLED
             await self._handle_timer_event(self.site, cancelled, timer)
         return timer

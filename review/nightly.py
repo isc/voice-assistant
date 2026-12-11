@@ -275,15 +275,17 @@ def health():
 
 def busy():
     """Why the server can't restart now, or None: a restart cuts the Spotify stream it serves (radios
-    play from their own servers) and loses its timers."""
+    play from their own servers), and a timer ringing meanwhile; the others are saved, armed again at start
+    (AD-127)."""
     music = get_json("http://127.0.0.1:3678/status") or {}
     if music and not music.get("stopped") and not music.get("paused"):
         return "de la musique passe"
     state = health()
     if state is None:
         return "le serveur ne répond pas"
-    if state.get("timers"):
-        return "un minuteur tourne"
+    # A server from before AD-127 says no next_timer, and loses every timer at a restart
+    if state.get("timers") and (state.get("next_timer") or 0) < 600:
+        return "un minuteur sonne dans moins de 10 minutes"
 
 
 @dataclass
