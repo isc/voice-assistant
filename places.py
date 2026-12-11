@@ -61,6 +61,12 @@ def _relative(day: date, today: date) -> Optional[str]:
     return {0: "aujourd'hui", 1: "demain"}.get((day - today).days)
 
 
+def day_said(day: date, today: date) -> str:
+    """« demain (samedi 12 décembre) », or the date alone past tomorrow."""
+    relative = _relative(day, today)
+    return f"{relative} ({_date(day)})" if relative else _date(day)
+
+
 def _span(start: datetime, end: datetime, state: State, comment: str) -> str:
     # Spans are cut at midnight: one that ends on the next day ends at midnight
     text = f"{start:%H:%M}-{'24:00' if end.date() > start.date() else f'{end:%H:%M}'}"
@@ -102,8 +108,7 @@ def week(
             text = "ouvert toute la journée"
         else:
             text = ", ".join(_span(*span) for span in spans) or "fermé"
-        relative = _relative(start.date(), today)
-        days[f"{relative} ({_date(start.date())})" if relative else _date(start.date())] = text
+        days[day_said(start.date(), today)] = text
 
     if change:
         relative = _relative(change.date(), today)

@@ -3360,25 +3360,20 @@ class TestTimerManager(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(e[0].value == 0 for e in self.events))  # STARTED = 0
         self.manager.cancel_all()
 
-    async def test_cancel_timer_by_name(self):
-        self.manager.start_timer(60, "pâtes", self._on_event)
+    async def test_cancel_timer_by_id(self):
+        timer = self.manager.start_timer(60, "pâtes", self._on_event)
         await asyncio.sleep(0.05)
-        cancelled = self.manager.cancel_timer(name="pâtes")
-        self.assertIsNotNone(cancelled)
-        self.assertEqual(cancelled.name, "pâtes")
+        self.assertIs(self.manager.cancel_timer(timer.id), timer)
         self.assertEqual(len(self.manager.get_timers()), 0)
+        self.assertIsNone(self.manager.cancel_timer(timer.id))
 
-    async def test_cancel_only_timer(self):
-        """When there's only one timer, cancel it even if the name doesn't match."""
-        self.manager.start_timer(60, None, self._on_event)
-        await asyncio.sleep(0.05)
-        cancelled = self.manager.cancel_timer(name="whatever")
-        self.assertIsNotNone(cancelled)
-        self.assertEqual(len(self.manager.get_timers()), 0)
-
-    async def test_cancel_nonexistent(self):
-        result = self.manager.cancel_timer(name="nope")
-        self.assertIsNone(result)
+    async def test_the_only_timer_whatever_its_name(self):
+        """When there's only one timer, a spoken cancel means it even if the name doesn't match."""
+        timer = self.manager.start_timer(60, None, self._on_event)
+        self.assertEqual(self.manager.matching("whatever"), [timer])
+        self.assertEqual(self.manager.matching(None), [timer])
+        self.manager.cancel_all()
+        self.assertEqual(self.manager.matching("nope"), [])
 
     async def test_timer_finishes(self):
         self.manager.start_timer(1, None, self._on_event)
@@ -4051,6 +4046,16 @@ class TestLengthRetry(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(message["tool_calls"][0]["function"]["name"], "end_conversation")
         self.assertEqual(len(self.llm.payloads), 1)
 
+    async def test_several_calls_cut_short_get_more_room_once(self):
+        """Six events asked, four made: the batch was cut at 200 tokens, not looping (2026-12-11, AD-126)."""
+        cut, whole = ("length", 200, "", ["create_event"] * 4), ("tool_calls", 300, "", ["create_event"] * 6)
+        message = await self.complete(cut, whole)
+        self.assertEqual(len(message["tool_calls"]), 6)
+        self.assertEqual([p["max_tokens"] for p in self.llm.payloads], [200, 400])
+        message = await self.complete(cut, ("length", 400, "", ["create_event"] * 8))
+        self.assertEqual(len(message["tool_calls"]), 8)  # kept: a loop, or as many as 400 tokens hold
+        self.assertEqual(len(self.llm.payloads), 2)
+
     async def test_a_long_answer_cut_short_gets_more_room(self):
         message = await self.complete(("length", 200, "mot " * 200, []), ("stop", 300, "Une longue histoire.", []))
         self.assertEqual(message["content"], "Une longue histoire.")
@@ -4077,6 +4082,24 @@ class TestLLMLoop(unittest.IsolatedAsyncioTestCase):
     async def ask(self, dry_run=False, text="quel temps fait-il ?"):
         with patch("llm.chat_completion", AsyncMock(side_effect=list(self.replies))) as self.completion:
             return await self.server.process_with_llm(None, text, dry_run=dry_run)
+
+    async def test_a_call_again_is_not_run_again_but_a_cancel(self):
+        """show_image ran 3 times (2026-10-11); but each cancel cancels another timer: « supprime les rappels »
+        cancelled one of six, the next three calls given its result (2026-12-11, AD-126). Within a round, each
+        call runs: which ones did was down to the first having finished before the next started."""
+        for name, runs in (("get_weather", 2), ("cancel_timer", 3)):  # the twins of a round both run
+            def call(n, name=name):
+                return {"id": f"c{n}", "function": {"name": name, "arguments": '{"label": "Rappel"}'}}
+
+            self.replies = [
+                {"role": "assistant", "content": "", "tool_calls": [call(1), call(2)]},
+                {"role": "assistant", "content": "", "tool_calls": [call(3)]},
+                {"role": "assistant", "content": "C'est fait."},
+            ]
+            self.server.execute_function.reset_mock()
+            self.server.new_request()
+            await self.ask(text="supprime les rappels")
+            self.assertEqual(self.server.execute_function.await_count, runs, name)
 
     async def test_history_keeps_the_calls(self):
         """With only « request → C'est fait », gemma answered repeats from history, calling nothing."""
@@ -5454,13 +5477,60 @@ class TestQuietMicrophone(unittest.IsolatedAsyncioTestCase):
 
 
 class TestTimers(unittest.IsolatedAsyncioTestCase):
-    async def test_cancel_the_only_timer_without_its_name(self):
+    async def test_which_a_spoken_cancel_means(self):
+        """By name, plural or not, by hour, all of them; several unnamed is a question (AD-126)."""
         from timer import TimerManager
 
         manager = TimerManager()
-        manager.start_timer(300, None, AsyncMock())
-        self.assertIsNotNone(manager.cancel_timer(name=None))
-        self.assertEqual(manager.get_timers(), [])
+        self.addCleanup(manager.cancel_all)
+        for hour in ("10:00", "14:00", "18:00") * 2:
+            manager.start_alarm(hour, "Rappel", AsyncMock())
+        pasta = manager.start_timer(300, "pâtes", AsyncMock())
+
+        def times(timers):
+            return [t.target_time for t in timers]
+
+        self.assertEqual(manager.matching("pâtes"), [pasta])
+        self.assertEqual(manager.matching("pates"), [pasta])  # accents, as Parakeet may write it
+        self.assertEqual(len(manager.matching("rappels", every=True)), 6)
+        self.assertEqual(len(manager.matching("Rappel")), 1)  # « annule le rappel »: the first to ring
+        self.assertEqual(times(manager.matching("Rappel", "14h", every=True)), ["14:00", "14:00"])
+        self.assertEqual(manager.matching(None, "15:00"), [])
+        self.assertEqual(manager.matching(None, "14:00"), [])  # two at 14:00: which one?
+        self.assertEqual(manager.matching("minuteur"), [])  # a name none has, seven timers: which one?
+        self.assertEqual(len(manager.matching("minuteurs", every=True)), 7)
+        self.assertEqual(len(manager.matching(None, "pas une heure", every=True)), 7)
+
+    async def test_a_cancel_says_what_is_left(self):
+        """« J'ai annulé toutes les alarmes restantes » was said with three still set (2026-12-11, AD-126)."""
+        server = make_server()
+        self.addCleanup(server.timer_manager.cancel_all)
+        server.new_request(None)
+        for hour in ("10:00", "14:00") * 2:
+            await server.execute_function("set_alarm", {"time": hour, "label": "Rappel"})
+        said = await server.execute_function("cancel_timer", {"label": "Rappel", "time": "10:00"})
+        self.assertRegex(said, r'^Annulé : l\'alarme "Rappel" de (aujourd\'hui|demain) \(\w+ \d+ \w+\) à 10:00\. Encore en cours : ')
+        self.assertEqual(said.count("Rappel"), 4)  # one cancelled, three left
+        said = await server.execute_function("cancel_timer", {"label": "rappels", "all": True})
+        self.assertTrue(said.endswith("Plus aucun minuteur ni alarme."), said)
+        self.assertEqual(server.timer_manager.get_timers(), [])
+        self.assertEqual(await server.execute_function("cancel_timer", {"all": "true"}), "Aucun timer actif")
+
+    async def test_an_alarm_says_its_day(self):
+        """« dimanche à 10h » was an alarm for tomorrow, told « programmée pour 10:00 » (2026-12-11, AD-126)."""
+        from timer import Timer
+        from voice_server import _alarm_day
+
+        friday = datetime(2026, 12, 11, 18, 46)
+        timer = Timer(id="a", name=None, total_seconds=60, fire_at=(friday + timedelta(hours=16)).timestamp())
+        with patch("voice_server.datetime.date", wraps=date) as day:
+            day.today.return_value = friday.date()
+            self.assertEqual(_alarm_day(timer), "demain (samedi 12 décembre)")
+        server = make_server()
+        self.addCleanup(server.timer_manager.cancel_all)
+        server.new_request(None)
+        said = await server.execute_function("set_alarm", {"time": "7h30"})
+        self.assertRegex(said, r"^Alarme programmée pour (aujourd'hui|demain) \(\w+ \d+ \w+\) à 07:30$")
 
 
 class FakePushService:

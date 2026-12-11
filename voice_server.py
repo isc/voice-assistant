@@ -63,7 +63,7 @@ from ha_client import (
 )
 from images import find_image
 from photos import Immich, Slideshow, summary
-from places import address_of, find_place
+from places import address_of, day_said, find_place
 from push import Push
 from recordings import Recordings
 from sites import Conversation, Site, load_sites, site_at_address
@@ -239,6 +239,11 @@ _REDOABLE = {
 }  # fmt: skip
 
 
+# Calls each of which acts again, never given an earlier one's result this turn: a cancel cancels another timer, and
+# « supprime les rappels », one call a round, cancelled one alarm of six (2026-12-11, AD-126)
+_EACH_CALL_ACTS = {"cancel_timer"}
+
+
 def _redoable(function_name, arguments) -> bool:
     asks_current = function_name == "music_control" and arguments.get("action") == "current"
     return function_name in _REDOABLE and not asks_current  # « qu'est-ce qui passe ? » is a read
@@ -344,9 +349,19 @@ def _timer_finished_text(timer) -> str:
     return f"Le timer de {_format_duration(timer.total_seconds)} est terminé !"
 
 
+def _alarm_day(timer) -> str:
+    """The day an alarm rings, never past tomorrow, as the weather says it: « demain (samedi 12 décembre) »."""
+    return day_said(datetime.date.fromtimestamp(timer.fire_at), datetime.date.today())
+
+
+def _describe_timers(timers) -> str:
+    return ", ".join(map(_describe_timer, timers))
+
+
 def _describe_timer(timer) -> str:
     if timer.is_alarm and timer.target_time:
-        return f"l'alarme de {timer.target_time}"
+        named = f' "{timer.name}"' if timer.name else ""
+        return f"l'alarme{named} de {_alarm_day(timer)} à {timer.target_time}"
     if timer.name:
         return f'le timer "{timer.name}"'
     return f"le timer de {_format_duration(timer.total_seconds)}"
@@ -1477,15 +1492,28 @@ class VoiceAssistantServer:
         if function_name == "set_alarm":
             time_str = arguments.get("time", "")
             label = arguments.get("label")
-            self.timer_manager.start_alarm(time_str, label, **await self._timer_owners())
-            return f"Alarme programmée pour {time_str}"
+            alarm = self.timer_manager.start_alarm(time_str, label, **await self._timer_owners())
+            # The day, which the model checks against the one asked: « dimanche à 10h » was an alarm for
+            # tomorrow, told « programmée pour 10:00 » (2026-12-11, AD-126)
+            return f"Alarme programmée pour {_alarm_day(alarm)} à {alarm.target_time}"
 
         if function_name == "cancel_timer":
-            if timer := await self.cancel_timer(name=arguments.get("label")):
-                return f"Annulé: {_describe_timer(timer)}"
-            if running := self.timer_manager.get_timers(self._client):
-                names = ", ".join(map(_describe_timer, running))
-                return f"Plusieurs timers en cours ({names}) : lequel annuler ?"
+            every = arguments.get("all") in (True, "true")
+            chosen = self.timer_manager.matching(arguments.get("label"), arguments.get("time"), self._client, every)
+            for timer in chosen:
+                await self.cancel_timer(timer.id)
+            running = self.timer_manager.get_timers(self._client)
+            # What is left, so that « j'ai annulé toutes les alarmes » is no longer said with three still set
+            # (2026-12-11, AD-126)
+            if chosen:
+                left = "Plus aucun minuteur ni alarme."
+                if running:
+                    left = f"Encore en cours : {_describe_timers(running)}."
+                return f"Annulé : {_describe_timers(chosen)}. {left}"
+            if len(running) > 1:
+                return f"Plusieurs timers en cours ({_describe_timers(running)}) : lequel annuler ?"
+            if running:
+                return f"Aucun ne correspond. En cours : {_describe_timers(running)}."
             return "Aucun timer actif"
 
         # Weather — standalone, doesn't need HA
@@ -2432,10 +2460,9 @@ class VoiceAssistantServer:
         if api:
             await self._announce_timer_finished(api, text, site)
 
-    async def cancel_timer(self, timer_id: Optional[str] = None, name: Optional[str] = None) -> Optional[Timer]:
-        """Cancel a timer of this site by id or name (with neither, the only one the asker sees), and its
-        satellite's countdown."""
-        timer = self.timer_manager.cancel_timer(timer_id, name, self._client)
+    async def cancel_timer(self, timer_id: str) -> Optional[Timer]:
+        """Cancel a timer of this site by id, and its satellite's countdown."""
+        timer = self.timer_manager.cancel_timer(timer_id)
         if timer:
             from aioesphomeapi import VoiceAssistantTimerEventType
 
@@ -2588,7 +2615,7 @@ class VoiceAssistantServer:
                 except (TypeError, ValueError):
                     # One malformed call must not fail the whole request and the calls beside it
                     logger.warning(f"Malformed arguments for {function_name}: {tool_call['function']['arguments']!r}")
-                    return {"function": function_name, "args": {}, "error": "arguments"}, "Erreur: arguments illisibles"
+                    return {"function": function_name, "args": {}, "error": "arguments"}, "Erreur: arguments illisibles", None
                 logger.info(f"Function call: {function_name}({function_args})")
                 if (asked := self._as_asked(function_name, function_args)) != (function_name, function_args):
                     # The call as run, in the history too: the next turn reads what was done
@@ -2601,27 +2628,29 @@ class VoiceAssistantServer:
                 if key in done:
                     logger.info(f"Already run this turn: {function_name}")
                     tc_entry["result"] = done[key]
-                    return tc_entry, done[key]
+                    return tc_entry, done[key], None
                 if function_name not in offered:
                     logger.warning(f"Function not offered: {function_name}")
                     tc_entry["result"] = f"Fonction {function_name} non disponible"
-                    return tc_entry, tc_entry["result"]
+                    return tc_entry, tc_entry["result"], None
                 if dry_run:
                     tc_entry["result"] = (refused := self._refused(function_name, function_args)) or "OK"
                     if function_name in self._DEVICE_DOMAINS and not refused:  # what « OK » does not say (AD-125)
                         with contextlib.suppress(TypeError, AttributeError):  # an entity not a string: none
                             tc_entry["devices"] = self._devices_reached(function_name, function_args)
-                    return tc_entry, tc_entry["result"]
+                    return tc_entry, tc_entry["result"], None
                 result = await self._run_call(tc_entry)
-                if "error" not in tc_entry:
-                    done[key] = result
-                return tc_entry, result
+                remembered = "error" not in tc_entry and function_name not in _EACH_CALL_ACTS
+                return tc_entry, result, key if remembered else None
 
             message["tool_calls"] = self._one_sweep(message["tool_calls"])  # the history too reads what ran
             outcomes = await asyncio.gather(*(run_tool(tc) for tc in message["tool_calls"]))
+            # Known once the round is over: within it, the model asked for each call, and a twin call ran or got
+            # the first's result as that one had finished or not (2026-12-11, AD-126)
+            done.update((key, result) for _, result, key in outcomes if key)
 
             tool_messages = []
-            for (tc_entry, result), tool_call in zip(outcomes, message["tool_calls"]):
+            for (tc_entry, result, _), tool_call in zip(outcomes, message["tool_calls"]):
                 _mark_outcome(tc_entry, result)
                 self._last_tool_calls.append(tc_entry)
                 tool_messages.append(

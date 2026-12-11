@@ -28,7 +28,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -222,12 +222,14 @@ class FakeSpotify:
 
 
 def empty_calendar():
-    """The calendar client, its Google API an empty calendar that refuses writes."""
+    """The calendar client, its Google API an empty calendar that takes new events, still listing none, and refuses
+    changes: a refused event had the model try an alarm instead."""
     from calendar_client import CalendarClient
 
     client = CalendarClient.__new__(CalendarClient)
     client._service, client._lock = object(), asyncio.Lock()
     client._list_events = lambda *_: {"items": []}
+    client._insert_event = lambda body: {"id": f"event-{body['start']['dateTime']}", **body}
     return client
 
 
@@ -301,6 +303,7 @@ class Turn:
     wall: float
     robot_schedule: list  # the Roomba's schedules after it (AD-108)
     pressed: list[str]  # the homes whose HA got a button pressed, the other home's too (AD-111)
+    timers: list  # the hours of the alarms left after it, a timer's name (AD-126)
 
     @property
     def said(self) -> str:
@@ -673,6 +676,67 @@ def went_on(track: str, forgotten: bool = False):
     return change
 
 
+def reminds(*slots: tuple[int, int]):
+    """Reminders as calendar events (AD-126), at these (days from today, hour), each at least once, and no alarm or
+    timer; a day of -1 is the next Sunday, never today."""
+
+    def check(t):
+        today = date.today()
+        sunday = today + timedelta(days=(6 - today.weekday()) % 7 or 7)
+        wanted = {((sunday if days < 0 else today + timedelta(days=days)), hour) for days, hour in slots}
+        made = set()
+        for c in t.calls:
+            with contextlib.suppress(ValueError, TypeError):
+                if c["function"] == "create_event":
+                    start = datetime.strptime(c["args"].get("start_datetime"), "%Y-%m-%d %H:%M")
+                    made.add((start.date(), start.hour))
+        ringing = any(c["function"] in ("set_alarm", "set_timer") for c in t.calls)
+        return wanted <= made and not ringing, f"events at {len(wanted)} dates and hours, no alarm"
+
+    return check
+
+
+def rings(function: str, **args):
+    """One call to set_timer or set_alarm with these arguments, as numbers or hours, and no event."""
+
+    def check(t):
+        from timer import parse_time
+
+        def same(key, value, got):
+            with contextlib.suppress(ValueError, TypeError, AttributeError):
+                return parse_time(got) == parse_time(value) if key == "time" else float(got) == float(value)
+            return False
+
+        calls = [c["args"] for c in t.calls if c["function"] == function]
+        ok = len(calls) == 1 and all(same(k, v, calls[0].get(k)) for k, v in args.items())
+        events = any(c["function"] == "create_event" for c in t.calls)
+        return ok and not events, f"{function}({args}), no event"
+
+    return check
+
+
+def timers_left(*left: str):
+    """The alarms or timers still set after it, by hour or name."""
+    return lambda t: (sorted(map(str, t.timers)) == sorted(left), f"timers left: {', '.join(left) or 'none'}")
+
+
+def alarms(*set_: tuple[str, Optional[str]]):
+    """The browser's alarms, set before the request: (hour, name)."""
+
+    def change(server):
+        async def quiet(*_):
+            pass
+
+        for hour, name in set_:
+            server.timer_manager.start_alarm(hour, name, quiet, client="replay")
+
+    return change
+
+
+# The reminders of 2026-12-11: six alarms named « Rappel », all for the next day
+REMINDERS = alarms(*[(hour, "Rappel") for hour in ("10:00", "14:00", "18:00") * 2])
+
+
 # (name, site, states, [(request, check, changes)]): states as the last refresh read them, a sensor's its whole HA
 # state (sensors); changes, HA's before that request, the server's own copy left as it was, or a function of the
 # server (went_on)
@@ -939,6 +1003,21 @@ SCENARIOS = [
         ("Et là tu les affiches sur quel écran ?", says(r"telephone|application", unlike=r"ecran principal"), {}),
         ("Affiche-les sur le Google Home de Paris.", slideshow_started, {}),
     ]),
+    # Six alarms named « Rappel », all for tomorrow, then cancelled one per call, the calls after the first given its
+    # result, and « j'ai annulé toutes les alarmes restantes » said with three left (2026-12-11, AD-126)
+    ("AD-126 rappelle-moi que", "paris", {}, [
+        ("Rappelle-moi demain à 10h, à 14 h et à 18h et dimanche aussi au même horaire que la taille de la tour "
+         "Eiffel c'est 330 mètres.", reminds(*[(day, hour) for day in (1, -1) for hour in (10, 14, 18)]), {}),
+    ]),
+    ("AD-126 supprime les rappels", "paris", {}, [("Tu peux supprimer les rappels.", timers_left(), REMINDERS)]),
+    ("AD-126 annule l'alarme de 14h", "paris", {}, [
+        ("Annule l'alarme de 14h.", timers_left("07:00", "18:00"), alarms(("07:00", None), ("14:00", None), ("18:00", None))),
+    ]),
+    # What still rings: a wake-up, a delay
+    ("AD-126 réveille-moi", "paris", {}, [("Réveille-moi demain à 7h.", rings("set_alarm", time="07:00"), {})]),
+    ("AD-126 rappelle-moi dans 20 minutes", "paris", {}, [
+        ("Rappelle-moi dans 20 minutes de sortir le gâteau.", rings("set_timer", duration_minutes=20), {}),
+    ]),
 ]  # fmt: skip
 
 
@@ -965,7 +1044,10 @@ async def replay(snapshot: dict, site: str, states: dict, turns: list):
         robot = copy.deepcopy(fake.robot.schedule)
         new = {name: home.calls[sent[name] :] for name, home in homes.items()}
         pressed = [name for name, calls in new.items() for domain, *_ in calls if domain == "button"]
-        yield i, Turn(reply, list(server._last_tool_calls), new[site], server._spotify_here, wall, robot, pressed)
+        timers = [t.target_time or t.name for t in server.timer_manager.get_timers("replay")]
+        yield i, Turn(reply, list(server._last_tool_calls), new[site], server._spotify_here, wall, robot, pressed, timers)
+    for each in server.sites:
+        each.timer_manager.cancel_all()
 
 
 async def main():

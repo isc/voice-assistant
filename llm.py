@@ -140,7 +140,8 @@ def get_tool_definitions(
     timer_tools = [
         {
             "name": "set_timer",
-            "description": "Mettre un minuteur (ex: 5 minutes, 1 heure 30)",
+            # « rappelle-moi dans 20 minutes de… » became an event, 10 times of 10, once events took reminders (AD-126)
+            "description": "Mettre un minuteur (ex: 5 minutes, 1 heure 30), aussi « rappelle-moi dans 20 minutes »",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -158,7 +159,8 @@ def get_tool_definitions(
         },
         {
             "name": "set_alarm",
-            "description": "Mettre une alarme ou un réveil à une heure précise",
+            # Within a day: « dimanche à 10h », said on a Friday, rang on Saturday (2026-12-11, AD-126)
+            "description": "Mettre une alarme ou un réveil à une heure précise, dans les prochaines 24 heures",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -176,7 +178,8 @@ def get_tool_definitions(
         },
         {
             "name": "cancel_timer",
-            "description": "Annuler un minuteur ou une alarme en cours",
+            # « supprime les rappels » made one call per round, each cancelling one of six (2026-12-11, AD-126)
+            "description": "Annuler un minuteur ou une alarme en cours. Plusieurs (« annule les rappels ») : all=true",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -184,6 +187,8 @@ def get_tool_definitions(
                         "type": "string",
                         "description": "Nom du timer à annuler",
                     },
+                    "time": {"type": "string", "description": "Heure de l'alarme, HH:MM, si dite"},
+                    "all": {"type": "boolean"},
                 },
                 "required": [],
             },
@@ -233,10 +238,12 @@ def get_tool_definitions(
             },
             {
                 "name": "create_event",
-                # « rajoute sur ce rendez-vous qu'il a lieu au… » made a second event (2026-10-19, AD-072)
+                # « rajoute sur ce rendez-vous qu'il a lieu au… » made a second event (2026-10-19, AD-072). A
+                # reminder was six alarms named « Rappel », which said nothing of it (2026-12-11, AD-126)
                 "description": (
                     "Ajouter un nouvel événement à l'agenda. Jamais pour changer un événement déjà dans "
-                    "l'agenda : c'est update_event."
+                    "l'agenda : c'est update_event. Aussi pour un rappel à une heure ou un jour (« rappelle-moi "
+                    "demain à 10h que… ») : un appel par date et heure."
                 ),
                 "parameters": {
                     "type": "object",
@@ -1038,6 +1045,12 @@ async def chat_completion(
                     content = (choice["message"].get("content") or "").strip()
                     if finish_reason == "length" and not hit_budget:
                         logger.error(f"LLM context full: prompt {usage.get('prompt_tokens')} tokens")
+                    elif finish_reason == "length" and len(called) > 1 and attempt == 0:
+                        # Several calls: a batch longer than the budget, not a loop. Six events asked, four
+                        # made, the last two cut, and the reply said all of them made (2026-12-11, AD-126)
+                        logger.warning(f"LLM calls cut at {budget} tokens: {called}, retrying with {budget * 2}")
+                        payload[max_tokens_key] = budget * 2
+                        continue
                     elif finish_reason == "length" and (called or content and len(content) < budget):
                         # Fewer characters than tokens: the answer is there, the rest was a loop
                         logger.warning(f"LLM looped past its reply to {budget} tokens: keeping {content!r}, calls {called}")

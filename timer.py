@@ -1,6 +1,7 @@
 """Timer manager — in-memory timers with asyncio scheduling and ESP event forwarding."""
 
 import asyncio
+import contextlib
 import logging
 import time
 import uuid
@@ -9,6 +10,8 @@ from datetime import datetime, timedelta
 from typing import Callable, Coroutine
 
 from aioesphomeapi import VoiceAssistantTimerEventType
+
+from ha_client import fold
 
 logger = logging.getLogger(__name__)
 
@@ -92,22 +95,9 @@ class TimerManager:
         timer.target_time = target_time_str
         return timer
 
-    def cancel_timer(
-        self, timer_id: str | None = None, name: str | None = None, client: str | None = None
-    ) -> Timer | None:
-        """Cancel an active timer by ID, or by name: a spoken one, so with neither or a name that
-        matches none, the only active timer (« annule le minuteur ») that `client` sees (get_timers).
-        Returns the cancelled timer or None."""
-        timer = None
-        if timer_id:
-            timer = self.timers.get(timer_id)
-        else:
-            active = self.get_timers(client)
-            if name:
-                timer = next((t for t in active if t.name and t.name.lower() == name.lower()), None)
-            if not timer and len(active) == 1:
-                timer = active[0]
-
+    def cancel_timer(self, timer_id: str) -> Timer | None:
+        """Cancel an active timer by ID (a spoken one: `matching`). Returns the cancelled timer or None."""
+        timer = self.timers.get(timer_id)
         if timer and timer.is_active:
             timer.is_active = False
             if timer.task and not timer.task.done():
@@ -116,6 +106,24 @@ class TimerManager:
             logger.info(f"Timer cancelled: id={timer.id} name={timer.name}")
             return timer
         return None
+
+    def matching(
+        self, name: str | None = None, at: str | None = None, client: str | None = None, every: bool = False
+    ) -> list[Timer]:
+        """The active timers `client` sees (get_timers) that a spoken cancel means: those so named, plural or
+        not, or any when the name is none of theirs (« annule le minuteur »); of these, the alarms ringing at
+        `at`, if it says an hour. All of them when `every`; else the one left, or the first to ring of a name
+        several share (« annule le rappel »). None when several remain unnamed: which one is a question."""
+        active = self.get_timers(client)
+        named = [t for t in active if name and t.name and _same_name(t.name, name)]
+        chosen = named or active
+        if at:
+            with contextlib.suppress(ValueError):  # not an hour: every hour
+                hour = parse_time(str(at))
+                chosen = [t for t in chosen if t.target_time and parse_time(t.target_time) == hour]
+        if every or len(chosen) <= 1:
+            return chosen
+        return chosen[:1] if named else []
 
     def get_timers(self, client: str | None = None) -> list[Timer]:
         """Active timers by fire time, those `client` sees: its site's satellite's, and the ones that
@@ -151,6 +159,15 @@ class TimerManager:
             logger.debug(f"Timer task cancelled: id={timer.id}")
         except Exception as e:
             logger.error(f"Timer error: {e}")
+
+
+def _same_name(a: str, b: str) -> bool:
+    """Two timer names alike, the one said plural or not, accents or not: « les rappels » are the timers « Rappel »."""
+
+    def singular(name: str) -> str:
+        return " ".join(word.rstrip("sx") for word in fold(name).split())
+
+    return singular(a) == singular(b)
 
 
 def parse_time(time_str: str) -> tuple[int, int]:

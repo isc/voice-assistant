@@ -131,8 +131,8 @@ Open models that run on charras, checked against ours on 2026-10-21. Mistral's V
 Silero VAD stays: nothing newer replaces it for French.
 
 ### Left over from the 2026-10-11 audit
-- **Timers that survive a restart**: every deploy drops them, an evening deploy cancels the next morning's alarm without a word. Save alarms to a file and re-arm them at startup; when one fires with no satellite connected, wait for it or announce on an HA speaker.
-- **Alarms beyond 24 hours**: « réveille-moi lundi à 7h » sets the next 7:00. A `date` parameter, and the reply naming the day.
+- **Timers that survive a restart**: every deploy drops them, an evening deploy cancels the next morning's alarm without a word. So do charras's own reboots after its updates (home-infra `maj-nuit`), at 4:06 (2026-12-03, 12-06, 12-09), which the nightly review's « a timer runs » cannot hold back. Save alarms to a file and re-arm them at startup; when one fires with no satellite connected, wait for it or announce on an HA speaker.
+- **Alarms beyond 24 hours**: « réveille-moi lundi à 7h » sets the next 7:00. The result names the day and `set_alarm` says « dans les prochaines 24 heures », a reminder going to the calendar (AD-126); left, a `date` parameter.
 - **Duplicate device names**: partly done. A kind of device with no room (« les volets », « la lumière ») gets a question, which room (AD-058); a name that several lights' names hold is all of them (AD-096). Left: a device's own name that several share, said with no room: Paris's three « Plafonnier » go to the closest match, and the reply does not say which room. Ask, or prefer the satellite's room, and name the room in the reply.
 - **Sensor search in French**: « chlore », « sel », « consommation », « batterie » miss the English sensor names (« Free Chlorine », « Salinity »…); « eau » matches « Bureau ». Word prefixes and a small French→English map.
 
