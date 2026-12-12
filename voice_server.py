@@ -23,7 +23,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, Optional
+from typing import Any, Awaitable, Callable, Coroutine, Dict, Optional
 from urllib.parse import urljoin
 
 import aiohttp
@@ -47,7 +47,6 @@ import vacuum_schedules
 from ha_client import (
     ALARM_MODES,
     HOME_DEVICES,
-    LOCAL_CONFIG,
     VACUUM_ACTIONS,
     ToolResult,
     about_a_door,
@@ -61,14 +60,14 @@ from ha_client import (
     is_whole_house,
     normalize,
     quieted,
-    vacuum_map,
+    words,
 )
 from images import find_image
 from photos import Immich, Slideshow, summary
 from places import address_of, day_said, find_place
 from push import Push
-from recordings import Recordings
-from sites import Conversation, Site, load_sites, site_at_address
+from recordings import RECORDINGS_DAYS, Recordings
+from sites import Conversation, Household, Site, Voice, load_households, site_at_address
 from spotify import CONTROLS, Spotify, SpotifyError, SpotifyNotConnected, SpotifySearchError
 from timer import Timer, saved
 from vad import MAX_SECONDS, WAIT_FOR_FOLLOW_UP, WAIT_FOR_SPEECH, SpeechEnd, Transcribed, quiet_speech
@@ -194,6 +193,8 @@ def _speaker_left_on(entities: dict, urls: set[str]) -> Optional[tuple[str, str]
     )
 
 
+# A home that is none of this household's, named or not: the others' are never said (AD-128)
+_NO_SUCH_HOME = "Rien n'a été fait : cette maison est inconnue ici"
 # The result of an action on several rooms that the request did not say (AD-058)
 _WHICH_ROOM = "Rien n'a été fait : la demande ne dit pas dans quelle pièce. Demande laquelle."
 # A door is unlocked, an alarm disarmed, from the web app alone, by a tap on the button its request shows, this
@@ -314,6 +315,11 @@ def _results_said(results) -> str:
     return ". ".join(getattr(result, "shown", result) for result in results if result)
 
 
+def _said_in(arguments: dict, *keys: str) -> dict[str, str]:
+    """The words a call has under these arguments."""
+    return {key: value for key in keys if isinstance(value := arguments.get(key), str)}
+
+
 def _mark_outcome(tc_entry: dict, result: str) -> None:
     """What the web app reads of a call in the log: that it did nothing, by its error or its result, else
     whether a shortcut may run it again."""
@@ -413,6 +419,7 @@ class _Request:
     # From this machine itself, not through Funnel: a development session's curl or a script, never the family's. It
     # acts, but it is a test's all the same: the tests' conversation, its log lines and its exchange say so (AD-100)
     test: bool = False
+    said: Optional[str] = None  # the request's words; None for a shortcut, which has its calls alone
 
     @property
     def tag(self) -> Optional[str]:
@@ -445,15 +452,24 @@ class _Offer:
 _current_request: ContextVar[_Request] = ContextVar("current_request")
 
 
+# A web app key in its link (`?k=…`), which the access log wrote with each first opening
+_KEY_IN_LINK = re.compile(r"([?&]k=)[^&\s\"]+")
+
+
 class _LogFormat(logging.Formatter):
     """Each line a dry run logs, a traceback's too, starts with « [dry run] », a request from this machine's with
-    « [test] »: the nightly review leaves them out (AD-085, AD-100)."""
+    « [test] »: the nightly review leaves them out (AD-085, AD-100). Before it, a line logged for another household
+    than the first says which, « [household parents] »: left out too, unless that household agrees (AD-128). A
+    household's key is never written."""
 
     def format(self, record: logging.LogRecord) -> str:
         text = super().format(record)
-        if (request := _current_request.get(None)) and (tag := request.tag):
-            text = "\n".join(f"{tag} {line}" for line in text.split("\n"))
-        return text
+        request, site = _current_request.get(None), _current_site.get(None)
+        household = site.household.name if site else ""
+        tags = (household and f"[household {household}]", request and request.tag)
+        if prefix := "".join(f"{tag} " for tag in tags if tag):
+            text = "\n".join(prefix + line for line in text.split("\n"))
+        return _KEY_IN_LINK.sub(r"\1…", text)
 
 
 _log = logging.StreamHandler()
@@ -471,9 +487,17 @@ def _request_attribute(name: str) -> property:
     return property(lambda self: getattr(request(), name), lambda self, value: setattr(request(), name, value))
 
 
-def _site_attribute(name: str) -> property:
-    """An attribute of the site this task serves."""
-    return property(lambda self: getattr(self.site, name), lambda self, value: setattr(self.site, name, value))
+def _attribute_of(owner: str, name: str) -> property:
+    """An attribute of what this task serves: its `site`, that one's `household`, or the `voice` its satellite hears."""
+    return property(
+        lambda self: getattr(getattr(self, owner), name),
+        lambda self, value: setattr(getattr(self, owner), name, value),
+    )
+
+
+_site_attribute = partial(_attribute_of, "site")
+_voice_attribute = partial(_attribute_of, "voice")
+_household_attribute = partial(_attribute_of, "household")  # None for an account it has not (AD-128)
 
 
 class VoiceAssistantServer:
@@ -487,8 +511,6 @@ class VoiceAssistantServer:
     # later starts clean. Voice conversations usually end sooner anyway, via the end_conversation tool.
     CONVERSATION_TIMEOUT = 600  # seconds
 
-    # The HA speakers turned down while a request is heard: their site and own volumes (AD-049)
-    _ducked: Optional[tuple[Site, dict[str, float]]] = None
     # What Spotify was last asked to play (normalized), for the web app's shortcuts (AD-066)
     _spotify_query: Optional[str] = None
     # The track that search found, as the model was told (AD-087)
@@ -498,6 +520,25 @@ class VoiceAssistantServer:
     ha_client = _site_attribute("ha_client")
     timer_manager = _site_attribute("timer_manager")
     _last_media_target = _site_attribute("last_media_target")
+    _tool_semaphore = _site_attribute("tool_semaphore")
+    # Per household, read from the active site's: the accounts and the files (sites.Household, AD-128)
+    spotify = _household_attribute("spotify")
+    immich = _household_attribute("immich")
+    calendar_client = _household_attribute("calendar_client")
+    exchange_log = _household_attribute("exchange_log")
+    push = _household_attribute("push")
+    recordings = _household_attribute("recordings")
+    # Per satellite, the active site's (sites.Voice)
+    audio_buffer = _voice_attribute("audio_buffer")
+    audio_channel_1 = _voice_attribute("audio_channel_1")
+    quiet_mic = _voice_attribute("quiet_mic")
+    speech = _voice_attribute("speech")
+    skip_audio_until = _voice_attribute("skip_audio_until")
+    is_recording = _voice_attribute("is_recording")
+    is_followup = _voice_attribute("is_followup")
+    recording_task = _voice_attribute("recording_task")
+    _pipeline_running = _voice_attribute("pipeline_running")
+    _thinking_since = _voice_attribute("thinking_since")
     # Per request (_Request)
     _last_tool_calls = _request_attribute("tool_calls")
     _end_conversation = _request_attribute("end_conversation")
@@ -511,39 +552,26 @@ class VoiceAssistantServer:
     _dry_run = _request_attribute("dry_run")
     _test = _request_attribute("test")
     _test_tag = _request_attribute("tag")
+    _said = _request_attribute("said")
 
     def __init__(self):
         self.llm_config = (LLM_API_KEY, LLM_MODEL, LLM_URL)  # for /health
-        self.sites: list[Site] = load_sites()
-        self._keep_timers(Path(__file__).parent / "timers.json")
+        self.households: list[Household] = load_households()
+        for household in self.households:
+            self._open_files(household)
         # Site name -> set while its satellite is connected: a timer that rings meanwhile waits for it (AD-127)
         self._satellite_up: Dict[str, asyncio.Event] = defaultdict(asyncio.Event)
-        # Whose satellite holds the recording, VAD and pipeline state below: one conversation at a
-        # time. Also the site served by a task that names none, such as an untagged web request.
-        self._voice_site = self.sites[0]
-        self._pipeline_running = False
         # Site name -> its satellite, once connected
         self.devices: Dict[str, APIClient] = {}
         self._reconnect_logics: list[ReconnectLogic] = []
-
-        # Voice pipeline state
-        self.audio_buffer = bytearray()
-        self.audio_channel_1 = bytearray()  # the satellite's other microphone channel, its wake word's (AD-113)
-        self.quiet_mic: Optional[int] = None  # the level of speech too quiet for the VAD (AD-113)
-        self.is_recording = False
-        self.recording_task = None
-        self.last_audio_time = 0
 
         # Sub-engines (initialized in start())
         self.tts = None  # tts.PhononTTS
         self.stt = None  # stt.ParakeetSTT
 
-        # Google Calendar client
-        self.calendar_client = None
-        self.immich = Immich(IMMICH_URL, IMMICH_API_KEY) if IMMICH_API_KEY else None
+        # The server's one account, the first household's (AD-128)
+        self.households[0].immich = Immich(IMMICH_URL, IMMICH_API_KEY) if IMMICH_API_KEY else None
 
-        # Continuous conversation
-        self.is_followup = False  # True when the run started right after a reply that asked for a follow-up
         # Satellite client -> until when its next START is the follow-up a reply asked for
         self._followup_by: dict[APIClient, float] = {}
 
@@ -562,29 +590,15 @@ class VoiceAssistantServer:
         # Site name -> its satellite's Restart button, and when the server last pressed it (AD-113)
         self.device_restart_keys: Dict[str, int] = {}
         self._satellite_restarted: Dict[str, float] = {}
-        self._thinking_since = 0.0  # when the satellite was last sent STT_VAD_END (monotonic)
-        # Spotify through go-librespot (None when it is not running here)
-        self.spotify: Optional[Spotify] = None
         self._spotify_task: Optional[asyncio.Task] = None
         self._spotify_events: Optional[asyncio.Task] = None
         # The speaker playing the Spotify stream, with its site: one stream, one speaker at a time
         self._spotify_at: Optional[tuple[Site, tuple[str, str]]] = None
 
-        # Exchange log for web UI (persisted to disk)
-        from web_ui import ExchangeLog
-
-        self.exchange_log = ExchangeLog(Path(__file__).parent / "exchanges.json")
-        # The browsers a timer set from them rings on (AD-070)
-        self.push = Push(Path(__file__).parent / "push.json")
-        self.recordings = Recordings()
-        # Cap on concurrent tool calls: fast enough for a whole-house command while
-        # staying gentle on the single HomeKit bridge relaying every Velux.
-        self._tool_semaphore = asyncio.Semaphore(4)
         # Actuation service calls are fired here and drain in the background — held
         # so the tasks aren't garbage-collected mid-flight, discarded on completion.
         self._pending_service_calls: set = set()
         self._background_tasks: set = set()  # held until done, not awaited at shutdown
-        self._volume_lock = asyncio.Lock()  # turning speakers down and back up, in turn
         self._offers: dict[str, _Offer] = {}  # by id, the button's
 
         # HTTP server for serving TTS audio files
@@ -593,14 +607,64 @@ class VoiceAssistantServer:
         self.tts_dir.mkdir(exist_ok=True)
         logger.info(f"TTS directory: {self.tts_dir}")
 
+    def _open_files(self, household: Household) -> None:
+        """A household's exchanges, push subscriptions, timers and recordings, all in its own folder (AD-128). The
+        voices of another than the first are kept only if its config.local.json says how long (`recordings_days`)."""
+        from web_ui import ExchangeLog
+
+        if household.name:
+            household.directory.mkdir(parents=True, exist_ok=True)
+            household.directory.chmod(0o700)  # made by hand for its config.local.json, it may be open
+        household.exchange_log = ExchangeLog(household.directory / "exchanges.json")
+        household.push = Push(household.directory / "push.json")
+        days = household.config.get("recordings_days", 0) if household.name else RECORDINGS_DAYS
+        household.recordings = Recordings(household.directory / "recordings", days)
+        self._keep_timers(household)
+
+    @property
+    def every_site(self) -> list[Site]:
+        """Every household's: for what the server does for each (`_each_site`), never for a request, which reaches
+        `sites`."""
+        return [site for household in self.households for site in household.sites]
+
+    def _each_site(self):
+        """Every household's sites, each served while its turn lasts: what is logged and started then is its own."""
+        for site in self.every_site:
+            with self._serving(site):
+                yield site
+
     @property
     def site(self) -> Site:
-        """The site this task serves; for a task that names none, where someone last spoke."""
-        return _current_site.get(self._voice_site)
+        """The site this task serves; for a task that names none, where the first household last spoke."""
+        return _current_site.get(None) or self.households[0].voice_site
 
     @site.setter
     def site(self, site: Site) -> None:
         _current_site.set(site)
+
+    @contextlib.contextmanager
+    def _serving(self, site: Site):
+        """What runs meanwhile, and the tasks it starts, serve this site."""
+        token = _current_site.set(site)
+        try:
+            yield
+        finally:
+            _current_site.reset(token)
+
+    @property
+    def household(self) -> Household:
+        """The household of the site this task serves."""
+        return self.site.household
+
+    @property
+    def sites(self) -> list[Site]:
+        """The homes a request may reach: its household's (AD-128)."""
+        return self.household.sites
+
+    @property
+    def voice(self) -> Voice:
+        """What this site's satellite hears."""
+        return self.site.voice
 
     @property
     def device(self) -> Optional[APIClient]:
@@ -609,16 +673,8 @@ class VoiceAssistantServer:
 
     @property
     def _voice_busy(self) -> bool:
-        """A satellite's request being heard or answered."""
-        return self.is_recording or self._pipeline_running
-
-    def claim_voice(self, site: Site) -> bool:
-        """A site's satellite starts a request; refused while another site's conversation holds the voice state."""
-        if site is not self._voice_site and self._voice_busy:
-            logger.warning(f"Site {site.label} refused: a conversation is running at {self._voice_site.label}")
-            return False
-        self._voice_site = self.site = site
-        return True
+        """Some satellite's request being heard or answered."""
+        return any(site.voice.busy for site in self.every_site)
 
     @staticmethod
     def new_request(client: Optional[str] = None, address: Optional[str] = None, test: bool = False) -> None:
@@ -634,15 +690,17 @@ class VoiceAssistantServer:
             return self.site.tests
         return self.site.conversation_of(self._client)
 
-    def site_named(self, name: str) -> Optional[Site]:
-        return next((site for site in self.sites if site.name == name.strip().lower()), None)
+    def site_named(self, name: str, among: Optional[list[Site]] = None) -> Optional[Site]:
+        """The home so named, of this household unless `among` says where to look: another's is as unknown as one that
+        does not exist (AD-128)."""
+        return next((site for site in among or self.sites if site.name == name.strip().lower()), None)
 
     # === INIT ===
 
     async def start(self):
         """Start the server and connect to devices"""
         logger.info("Voice Assistant Server started")
-        for site in self.sites:
+        for site in self._each_site():
             logger.info(
                 f"Site {site.label}: ESP {site.esp_host or '(none)'}:{site.esp_port} | HA {site.ha_url or '(none)'}"
             )
@@ -658,20 +716,28 @@ class VoiceAssistantServer:
 
         await self.init_ha_clients()
         self._ha_refresh_task = asyncio.create_task(self._keep_ha_fresh())
-        self._calendar_task = asyncio.create_task(self._connect_calendar())
+        self._calendar_tasks = []
+        for household in self.households:
+            with self._serving(household.voice_site):
+                self._calendar_tasks.append(asyncio.create_task(self._connect_calendar()))
         await self.init_spotify()
         self._llm_check_task = asyncio.create_task(self._keep_llm_resident())
         await self.start_http_server()
-        self._recover_media_target()
-        self._restore_timers()
         for site in self.sites:
+            self._recover_media_target(site)
+        self._restore_timers()
+        for site in self._each_site():  # its handlers serve it too
             if site.esp_host:
                 await self.connect_to_device(site)
             else:
                 logger.info(f"Site {site.label}: no satellite configured")
 
     async def init_ha_clients(self):
-        """Connect to every site's Home Assistant, all at once, and discover entities."""
+        """Connect to every site's Home Assistant, all at once, and discover entities. The first household's are waited
+        for; another's, down or far, must not hold back the satellites and the web app here (AD-128)."""
+        for household in self.households[1:]:
+            for site in household.sites:
+                self._in_background(self._connect_ha_late(site), drained=False)
         await asyncio.gather(*(self._connect_ha(site) for site in self.sites))
         # Local time is the home's: the server may run elsewhere, or in UTC (charras). Homes in
         # several time zones would need it per site; both are in Europe/Paris.
@@ -681,13 +747,18 @@ class VoiceAssistantServer:
             time.tzset()
             logger.info(f"Time zone: {time_zone} (from Home Assistant)")
 
+    async def _connect_ha_late(self, site: Site) -> None:
+        with self._serving(site):
+            await self._connect_ha(site)
+            self._recover_media_target(site)
+
     async def _connect_ha(self, site: Site):
         from ha_client import HAClient
 
         if not site.ha_token:
             logger.info(f"Site {site.label}: no HA token configured, device control disabled")
             return
-        client = HAClient(site.ha_url, site.ha_token, site.name)
+        client = HAClient(site.ha_url, site.ha_token, site.name, site.household.config)
         if not await client.connect():
             await client.close()
             # A reload during an HA blip keeps the client that worked
@@ -708,7 +779,7 @@ class VoiceAssistantServer:
         """
         while True:
             await asyncio.sleep(_HA_REFRESH_SECONDS)
-            for site in self.sites:
+            for site in self._each_site():
                 try:
                     if site.ha_client:
                         await site.ha_client.refresh_entities()
@@ -726,12 +797,12 @@ class VoiceAssistantServer:
                 await self.stt.retry_gpu()
 
     async def init_calendar_client(self) -> bool:
-        """Connect to Google Calendar API. False when it has a token and Google did not answer."""
+        """Connect this household's Google Calendar. False when it has a token and Google did not answer."""
         from calendar_client import CalendarClient
 
-        project_dir = Path(__file__).parent
-        credentials_path = project_dir / os.environ.get("CALENDAR_CREDENTIALS", "client_secret.json")
-        token_path = project_dir / os.environ.get("CALENDAR_TOKEN", "token.json")
+        directory, env = self.household.directory, {} if self.household.name else os.environ
+        credentials_path = directory / env.get("CALENDAR_CREDENTIALS", "client_secret.json")
+        token_path = directory / env.get("CALENDAR_TOKEN", "token.json")  # in its folder alone for another household
 
         if not token_path.exists():
             logger.info("No calendar token found (run setup_calendar.py), calendar disabled")
@@ -754,13 +825,13 @@ class VoiceAssistantServer:
             await asyncio.sleep(_HA_REFRESH_SECONDS)
 
     async def init_spotify(self):
-        """Enable music when a go-librespot player answers on this host."""
+        """Enable music, the first household's, when a go-librespot player answers on this host."""
         spotify = Spotify()
         if not await spotify.reachable():
             logger.info("No go-librespot player reachable, Spotify disabled")
             await spotify.close()
             return
-        self.spotify = spotify
+        self.households[0].spotify = spotify
         spotify.stream.on_silence = self._stop_silent_spotify
         self._spotify_task = asyncio.create_task(spotify.stream.run())
         self._spotify_events = asyncio.create_task(spotify.watch())
@@ -781,25 +852,23 @@ class VoiceAssistantServer:
         """That speaker, while it listens to the stream."""
         return self._spotify_here if self.spotify and self.spotify.stream.listeners else None
 
-    def _recover_media_target(self) -> None:
-        """Pick up, per site, the HA speaker a previous run left on a radio or on the Spotify stream.
+    def _recover_media_target(self, site: Site) -> None:
+        """Pick up the HA speaker of a site that a previous run left on a radio or on the Spotify stream.
 
         A restart forgot it, so media commands without a room went to the voice device
         while the music went on, on the Sonos.
         """
         radios = {url for _, url in RADIO_STATIONS.values()}
-        for site in self.sites:
-            if not site.ha_client:
-                continue
-            stream = self._spotify_url(site) if self.spotify else None
-            found = _speaker_left_on(site.ha_client.entities, radios | {stream} - {None})
-            if not found:
-                continue
-            speaker, url = found
-            site.last_media_target = ("ha", speaker)
-            if url == stream:
-                self._spotify_at = (site, ("ha", speaker))
-            logger.info(f"Site {site.label}: {speaker} left on {url}, media commands without a room go there")
+        if not site.ha_client:
+            return
+        stream = self._spotify_url(site) if site.household.spotify else None
+        if not (found := _speaker_left_on(site.ha_client.entities, radios | {stream} - {None})):
+            return
+        speaker, url = found
+        site.last_media_target = ("ha", speaker)
+        if url == stream:
+            self._spotify_at = (site, ("ha", speaker))
+        logger.info(f"Site {site.label}: {speaker} left on {url}, media commands without a room go there")
 
     async def start_http_server(self):
         """Start HTTP server to host TTS audio files and web UI"""
@@ -808,12 +877,10 @@ class VoiceAssistantServer:
         app = web.Application()
         setup_routes(app, self)
         app.router.add_get("/tts/stream/{name}", self.tts.handle_stream)
-        if self.immich:
-            app.router.add_get(r"/tts/photos/{token:[\w-]+}.jpg", self._serve_photo)
+        app.router.add_get(r"/tts/photos/{token:[\w-]+}.jpg", self._serve_photo)
         # No listing: the LAN may fetch a reply by its URL, not browse every one
         app.router.add_static("/tts/", self.tts_dir)
-        if self.spotify:
-            app.router.add_get("/spotify/stream.mp3", self.spotify.stream.handle)
+        app.router.add_get("/spotify/stream.mp3", self._serve_spotify)
 
         runner = web.AppRunner(app)
         await runner.setup()
@@ -831,7 +898,7 @@ class VoiceAssistantServer:
         logger.info(f"HTTP TTS server started on http://{local_ip}:{HTTP_PORT}/tts/")
         # From this machine: the LAN gets only the speaker paths (AD-042)
         logger.info(f'Test endpoint: curl --json \'{{"text": "allume la lumière"}}\' http://localhost:{HTTP_PORT}/test')
-        for home in self.sites:
+        for home in self._each_site():
             # A site whose satellite cannot reach this host's LAN address names a relay
             home.http_base_url = home.tts_base_url or f"http://{local_ip}:{HTTP_PORT}/tts/"
             logger.info(f"Site {home.label}: TTS URL announced to the ESP: {home.http_base_url}")
@@ -883,9 +950,9 @@ class VoiceAssistantServer:
             logger.warning(f"Site {site.label}: ESP {host} disconnected ({reason}), will reconnect automatically")
             self.devices.pop(site.name, None)
             self._satellite_up[site.name].clear()
-            # A recording cut short would hold the voice state, refusing the other site for 30 s
-            if site is self._voice_site and self.is_recording:
-                self._end_recording()
+            if site.voice.is_recording:
+                with self._serving(site):
+                    self._end_recording()
 
         # No name: ReconnectLogic derives it from the host, and matches mDNS announcements with it
         # (an x.local satellite reconnects as soon as it appears; an IP gets no listener)
@@ -982,13 +1049,12 @@ class VoiceAssistantServer:
         logger.info(f"   Wake word: {wake_word_phrase}")
         logger.info(f"   Audio settings: {audio_settings}")
 
-        if not self.claim_voice(site):
-            return None  # the ESP takes it as an error
+        self.site = site.household.voice_site = site
 
         # The Voice PE lowers only its own speaker: next to the radio on the Google Home, the request
         # came out as « Est-ce que je peux mettre la boutique? »
         if site.ha_client:
-            self._in_background(self._lower_speakers(site))
+            self._in_background(self._lower_speakers())
 
         # ESPHome 2026.6 sends the last wake word again on a follow-up's START (2025.6 cleared it), and none on
         # a press of the Voice PE's button: a follow-up is the START right after a reply that asked for one
@@ -1020,20 +1086,20 @@ class VoiceAssistantServer:
 
         return 0
 
-    async def _lower_speakers(self, site: Site) -> None:
-        async with self._volume_lock:
-            if self._ducked:  # still down: the volumes read now would be the lowered ones, kept for good
+    async def _lower_speakers(self) -> None:
+        voice, ha_client = self.site.voice, self.ha_client
+        async with voice.volume_lock:
+            if voice.ducked:  # still down: the volumes read now would be the lowered ones, kept for good
                 return
-            volumes = await site.ha_client.playing_volumes()
-            self._ducked = site, volumes
-            await site.ha_client.set_volumes({eid: round(level * _DUCKED_SHARE, 2) for eid, level in volumes.items()})
+            volumes = voice.ducked = await ha_client.playing_volumes()
+            await ha_client.set_volumes({eid: round(level * _DUCKED_SHARE, 2) for eid, level in volumes.items()})
 
     async def _restore_speakers(self) -> None:
-        async with self._volume_lock:
-            if ducked := self._ducked:
-                self._ducked = None
-                site, volumes = ducked
-                await site.ha_client.set_volumes(volumes)
+        voice = self.site.voice
+        async with voice.volume_lock:
+            if volumes := voice.ducked:
+                voice.ducked = None
+                await self.ha_client.set_volumes(volumes)
 
     def _end_recording(self) -> None:
         """The request is heard: the speakers turned down for it go back up."""
@@ -1094,10 +1160,8 @@ class VoiceAssistantServer:
 
     async def handle_voice_assistant_stop(self, site: Site, abort: bool):
         """Called when a site's voice assistant stops"""
-        logger.info(f"Voice Assistant STOP ({site.label}, abort={abort})")
-        if site is not self._voice_site:
-            return
         self.site = site
+        logger.info(f"Voice Assistant STOP ({site.label}, abort={abort})")
 
         # The device stopped the run itself (start=False): the user closed the mic, so no reply
         if abort:
@@ -1160,15 +1224,14 @@ class VoiceAssistantServer:
 
         The Voice PE sends a second channel (data2), the one its wake word hears, which the VAD and Parakeet
         do not: it is kept beside the recording, to tell how it fares when the first one sticks low (AD-113)."""
-        if self.is_recording and site is self._voice_site:
-            self.site = site  # the pipeline may run from this task, once the VAD hears the end
+        self.site = site  # the pipeline may run from this task, once the VAD hears the end
+        if self.is_recording:
             # Skip early audio in follow-up mode to avoid TTS echo
             if self.skip_audio_until and time.time() < self.skip_audio_until:
                 return
 
             self.audio_buffer.extend(audio_bytes)
             self.audio_channel_1.extend(data2 or b"")
-            self.last_audio_time = time.time()
 
             await self.analyze_audio_vad()
 
@@ -1330,7 +1393,7 @@ class VoiceAssistantServer:
         return (
             site.name in self._playing
             or time.time() < self._followup_by.get(api, 0)
-            or (self._voice_site is site and self._voice_busy)
+            or site.voice.busy
         )
 
     def _unanswered(self, transcript: str, follow_up: bool) -> Optional[str]:
@@ -1372,26 +1435,38 @@ class VoiceAssistantServer:
         """The home a call names, and its arguments as read there: its `home`, else a home's name said in
         its entity, room or query (« la porte de Charras »), which is left out of them (AD-068)."""
         named = arguments.get("home")
-        said = {key: value for key in ("entity", "room", "query") if isinstance(value := arguments.get(key), str)}
-        words = fold(" ".join(said.values())).split()
+        said = _said_in(arguments, "entity", "room", "query")
         home = (self.site_named(named) if isinstance(named, str) else None) or next(
-            (site for site in self.sites if site.name and site.name in words), None
+            (site for site in self.sites if site.name and site.name in words(" ".join(said.values()))), None
         )
         if not home:
             return None
         there = {key: value for key, value in arguments.items() if key != "home"}
         for key, value in said.items():
-            kept = " ".join(word for word in value.split() if fold(word) != home.name)
+            kept = " ".join(word for word in value.split() if words(word) != {home.name})
             there[key] = kept if normalize(kept) else ""
         return home, there
 
-    async def _at(self, site: Site, work: Awaitable) -> Any:
-        """`work` done at another home, which it serves meanwhile; this request's home after."""
-        token = _current_site.set(site)
-        try:
+    def _home_out_of_reach(self, function_name: str, arguments: dict) -> bool:
+        """Whether a call names a home that is none of this household's: the `home` a model made up, or another
+        household's, said in its entity, its room or a sensor's keywords (AD-128). Run here instead, « ferme la porte de
+        Charras » would close this home's."""
+        home = arguments.get("home")
+        if isinstance(home, str) and home.strip() and not self.site_named(home):
+            return True
+        # A picture, a song or a place to search may well be named as a town is
+        said = _said_in(arguments, "entity", "room", *(["query"] if function_name == "get_sensor" else []))
+        elsewhere = {site.name for site in self.every_site if site.household is not self.household}
+        return bool(elsewhere & words(" ".join(said.values())))
+
+    async def _at(self, site: Site, work: Coroutine) -> Any:
+        """`work` done at another home, which it serves meanwhile; this request's home after. Never at another
+        household's, whatever resolved it (AD-128)."""
+        if site.household is not self.household:
+            work.close()
+            raise PermissionError("another household's home")
+        with self._serving(site):
             return await work
-        finally:
-            _current_site.reset(token)
 
     def _only_home_with(self, entity: str, room: Optional[str], domains: list[str]) -> Optional[Site]:
         """The one other home where a device this one lacks is found, as Charras's heating from Paris; in the
@@ -1735,9 +1810,12 @@ class VoiceAssistantServer:
         )
 
     def _refused(self, function_name: str, arguments: dict) -> Optional[str]:
-        """What a call gets without running, by what it says alone, else None; dry runs get it too (AD-047): a
-        speaker this home does not have, every room unasked (AD-058), and from the satellite, what only a tap in
-        the web app does (AD-068, AD-083)."""
+        """What a call gets without running, by what it says alone, else None; dry runs get it too (AD-047): another
+        household's home (AD-128), a speaker this home does not have, every room unasked (AD-058), and from the
+        satellite, what only a tap in the web app does (AD-068, AD-083)."""
+        if self._home_out_of_reach(function_name, arguments):
+            logger.warning(f"Not a home of this household: {function_name}({arguments}) refused")
+            return _NO_SUCH_HOME
         if refused := self._unknown_speaker(function_name, arguments) or self._unasked_sweep(function_name, arguments):
             return refused
         if function_name in _CONFIRMABLE and not self._client:  # a browser of the web app, where the button shows
@@ -1758,8 +1836,10 @@ class VoiceAssistantServer:
             client, arguments = named[0].ha_client, named[1]
         if not client:
             return []
-        entity = self._entity_said(function_name, arguments)
-        return client.resolve_all_entities(entity, arguments.get("room"), self._DEVICE_DOMAINS[function_name])
+        entity, room = self._entity_said(function_name, arguments), arguments.get("room")
+        if function_name == "turn_on":
+            client = client.without_unnamed(f"{entity} {room or ''}" if self._said is None else self._said)
+        return client.resolve_all_entities(entity, room, self._DEVICE_DOMAINS[function_name])
 
     async def _open_building_door(self) -> str:
         """This home's building door released, at any time, from the satellite as from the web app, no tap to confirm:
@@ -1833,7 +1913,7 @@ class VoiceAssistantServer:
         comes from the browser that asked, in time, once (AD-068, AD-083). Logged as that browser's request, at
         the home its page is on, which may not be the device's. None if no such offer waits."""
         offer = self._offers.get(offer_id)
-        if not offer or offer.client != self._client or offer.expires < time.time():
+        if not offer or offer.site not in self.sites or offer.client != self._client or offer.expires < time.time():
             return None
         del self._offers[offer_id]
         function_name = offer.call["function"]
@@ -2431,9 +2511,15 @@ class VoiceAssistantServer:
 
     async def _serve_photo(self, request: web.Request) -> web.Response:
         """A photo a slideshow gave its screen, by its token."""
-        if not (asset_id := self.immich.asset_of(request.match_info["token"])):
+        if not self.immich or not (asset_id := self.immich.asset_of(request.match_info["token"])):
             raise web.HTTPNotFound()
         return await self.immich.response(asset_id)
+
+    async def _serve_spotify(self, request: web.Request) -> web.StreamResponse:
+        """The Spotify stream, the household's whose account it is (AD-128)."""
+        if not self.spotify:
+            raise web.HTTPNotFound()
+        return await self.spotify.stream.handle(request)
 
     # === TIMER EVENTS ===
 
@@ -2443,48 +2529,53 @@ class VoiceAssistantServer:
         away = bool(
             self._address
             and self.site.public_host
-            and await site_at_address(self.sites, self._address) is not self.site
+            and await site_at_address([self.site], self._address) is None
         )
         return {"on_event": partial(self._handle_timer_event, self.site), "client": self._client, "satellite": not away}
 
-    def _keep_timers(self, path: Path) -> None:
-        """Timers survive a restart: saved in `path` at each change, armed again at start (AD-127)."""
-        self._timers_path = path
-        for site in self.sites:
-            site.timer_manager.on_change = self._save_timers
+    def _keep_timers(self, household: Household) -> None:
+        """Timers survive a restart: saved at each change, armed again at start (AD-127), each household's in its own
+        `timers.json`."""
+        for site in household.sites:
+            site.timer_manager.on_change = partial(self._save_timers, household)
 
-    def _save_timers(self) -> None:
-        """Every site's timers, armed again at the next start (AD-127)."""
-        timers = {site.name: list(map(saved, site.timer_manager.timers.values())) for site in self.sites}
+    def _save_timers(self, household: Household) -> None:
+        """The timers of a household's sites, armed again at the next start (AD-127)."""
+        timers = {site.name: list(map(saved, site.timer_manager.timers.values())) for site in household.sites}
         try:
-            write_private(self._timers_path, json.dumps(timers, ensure_ascii=False, indent=1))
+            write_private(household.directory / "timers.json", json.dumps(timers, ensure_ascii=False, indent=1))
         except OSError as e:
             logger.warning(f"Failed to save timers: {e}")
 
     def _restore_timers(self) -> None:
         """The timers saved before a restart, armed again: one due while the server was down rings at once, unless
         it is more than a quarter of an hour late (AD-127)."""
-        try:
-            sites = json.loads(self._timers_path.read_text())
-        except FileNotFoundError:
-            return
-        except (OSError, ValueError) as e:
-            logger.warning(f"Timers unreadable, none restored: {e}")
-            return
-        for site in self.sites:
-            for data in sites.get(site.name, []):
-                try:
-                    timer = Timer(**data)
-                except TypeError as e:
-                    logger.warning(f"Saved timer unreadable, dropped: {data}: {e}")
-                    continue
-                late = time.time() - timer.fire_at
-                if late > _TOO_LATE:
-                    logger.warning(f"Site {site.label}: {_describe_timer(timer)}, due {late / 60:.0f} min ago: dropped")
-                    continue
-                site.timer_manager.arm(timer, partial(self._handle_timer_event, site))
-                logger.info(f"Site {site.label}: restored {_describe_timer(timer)}, {timer.seconds_left}s left")
-        self._save_timers()  # without those dropped
+        for household in self.households:
+            try:
+                sites = json.loads((household.directory / "timers.json").read_text())
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError) as e:
+                logger.warning(f"Timers unreadable, none restored: {e}")
+                continue
+            for site in household.sites:
+                with self._serving(site):
+                    self._restore_site_timers(site, sites.get(site.name, []))
+            self._save_timers(household)  # without those dropped
+
+    def _restore_site_timers(self, site: Site, timers: list[dict]) -> None:
+        for data in timers:
+            try:
+                timer = Timer(**data)
+            except TypeError as e:
+                logger.warning(f"Saved timer unreadable, dropped: {data}: {e}")
+                continue
+            late = time.time() - timer.fire_at
+            if late > _TOO_LATE:
+                logger.warning(f"Site {site.label}: {_describe_timer(timer)}, due {late / 60:.0f} min ago: dropped")
+                continue
+            site.timer_manager.arm(timer, partial(self._handle_timer_event, site))
+            logger.info(f"Site {site.label}: restored {_describe_timer(timer)}, {timer.seconds_left}s left")
 
     async def _satellite_back(self, site: Site, timer: Timer) -> Optional[APIClient]:
         """The site's satellite, waited for while it connects, as long as `timer` may still ring: one due during
@@ -2503,7 +2594,7 @@ class VoiceAssistantServer:
             text = _timer_finished_text(timer)
             if timer.client:
                 message = {"title": "Alarme" if timer.is_alarm else "Minuteur", "body": text, "tag": timer.id}
-                self._in_background(self.push.send(timer.client, message))
+                self._in_background(site.household.push.send(timer.client, message))
             if timer.satellite and not api:
                 api = await self._satellite_back(site, timer)
         if api:
@@ -2564,6 +2655,7 @@ class VoiceAssistantServer:
         self._dry_run = dry_run
         logger.info(f'LLM input: "{text}"')
         self._keep_llm_loaded()
+        self._said = text
         self._whole_house = asks_whole_house(text)
         self._every_room = asks_every_room(text)
         self._heating_on = asks_heating_on(text)
@@ -2824,7 +2916,7 @@ class VoiceAssistantServer:
             "Quand l'utilisateur prend congé (merci, au revoir, bonne nuit, c'est tout), "
             "appelle end_conversation en plus de ta réponse."
         )
-        family = LOCAL_CONFIG.get("family", [])
+        family = self.household.config.get("family", [])
         if family:
             system_prompt += "\n" + _format_family_for_prompt(family)
         if not LLM_API_KEY:
@@ -2838,7 +2930,8 @@ class VoiceAssistantServer:
         return system_prompt
 
     def _tools(self) -> list:
-        """The tools this house offers: the model is given these, and only these run."""
+        """The tools this home offers, of its household's homes and accounts alone (AD-128): the model is given these,
+        and only these run."""
         from llm import get_tool_definitions
 
         homes = [site.name for site in self.sites if site.name]
@@ -2846,9 +2939,9 @@ class VoiceAssistantServer:
         locks = any(info["domain"] == "lock" for client in clients for info in client.entities.values())
         heating = list(dict.fromkeys(mode for client in clients for mode in client.heating_modes))
         alarm = list(dict.fromkeys(mode for client in clients for mode in client.alarm_modes()))
-        robots = [robot for client in clients for robot in client.vacuums]
+        maps = [client.vacuum_map(robot) for client in clients for robot in client.vacuums]
         schedules = any(client.robot_schedules and client.vacuums for client in clients)
-        vacuum_rooms = list(dict.fromkeys(room for robot in robots for room in vacuum_map(robot).get("rooms", ())))
+        vacuum_rooms = list(dict.fromkeys(room for each in maps for room in each.get("rooms", ())))
         return get_tool_definitions(
             self.ha_client,
             self.calendar_client,
@@ -2857,7 +2950,7 @@ class VoiceAssistantServer:
             locks=locks,
             heating=heating,
             alarm=alarm,
-            vacuum=bool(robots),
+            vacuum=bool(maps),
             vacuum_rooms=vacuum_rooms,
             vacuum_schedules=schedules,
             building_door=any(client.building_door for client in clients),
@@ -3078,6 +3171,8 @@ class VoiceAssistantServer:
         return list(await asyncio.gather(*map(done, shortcuts)))
 
     async def _call_in_effect(self, function_name: str, arguments: dict, state) -> bool:
+        if self._home_out_of_reach(function_name, arguments):
+            return False
         if function_name in self._ANY_HOME and (named := self._home_named(arguments)):
             home, arguments = named
             if home is not self.site:
@@ -3286,14 +3381,16 @@ async def main():
         # Let any fire-and-forget service calls reach HA before we tear down the
         # session — otherwise a restart right after "ferme tout" drops commands —
         # and speakers turned down for a request being heard go back up.
-        server._end_recording()
+        for _ in server._each_site():
+            server._end_recording()
         if server._pending_service_calls:
             logger.info(f"Draining {len(server._pending_service_calls)} pending service calls...")
             await asyncio.gather(*server._pending_service_calls, return_exceptions=True)
         for reconnect_logic in server._reconnect_logics:
             await reconnect_logic.stop()
-        if server.calendar_client:
-            await server.calendar_client.close()
+        for household in server.households:
+            if household.calendar_client:
+                await household.calendar_client.close()
 
     logger.info("Server stopped")
 

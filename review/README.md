@@ -20,6 +20,8 @@ the night itself went wrong.
    `~/.local/state/voice-assistant-review/<day>/` the day's requests (`exchanges.json`'s entries
    merged with `recordings/<day>/*.json`), the journal without the HTTP and streaming noise nor the dry
    runs (the server starts their lines with `[dry run]`: the tests', a development session's), and the WAVs.
+   The first household's only: another's lines start with `[household <name>]`, and are dropped, its folder not read,
+   unless its `households/<name>/config.local.json` says `"nightly_review": true` (AD-128).
 2. Whisper large-v3 (`~/.local/bin/transcrire`) transcribes
    each WAV again, beside Parakeet's transcript; the WAVs are then deleted.
 3. Claude (Opus, `claude -p --restricted`, `dontAsk`) works in a clone of `main`

@@ -30,7 +30,7 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from yarl import URL
 
@@ -91,6 +91,7 @@ class FakeHA:
         self.changes: list[tuple[float, str, str]] = [(0.0, eid, state) for eid, state in self.states.items()]
         self.sensors: dict[str, dict] = {}  # a scenario's sensors, HA's whole state: the snapshot has no sensor
         self.calls: list[tuple[str, str, dict]] = []
+        self.asked: list[str] = []  # the path of every request, a read's too: another household's gets none (AD-128)
         from test_unit import FakeRoombaSchedule
 
         self.robot = FakeRoombaSchedule()  # the Roomba's own schedules, through roomba_schedule (AD-108)
@@ -115,6 +116,7 @@ class FakeHA:
 
     def get(self, url, **kwargs):
         path = URL(url).path
+        self.asked.append(path)
         if path == "/api/states":
             return _Response(200, [self._state(eid) for eid in self.states] + list(self.sensors.values()))
         if (eid := path.removeprefix("/api/states/")) in self.states:
@@ -127,6 +129,7 @@ class FakeHA:
 
     def post(self, url, **kwargs):
         path, payload = URL(url).path, kwargs.get("json") or {}
+        self.asked.append(path)
         if path == "/api/template":
             if found := _STATES_TEMPLATE.search(payload["template"]):
                 ids = json.loads(found[1])
@@ -257,33 +260,31 @@ def ScenarioPhotos():
 
 
 def build_server(snapshot: dict, site: str):
-    """A server with the snapshot's homes, each behind its FakeHA, serving `site`."""
-    import ha_client
+    """A server with the snapshot's homes and, another household's, the neighbour's, each behind its FakeHA, serving
+    `site`. The calendar, the music and the photos are the snapshot's household's (AD-128)."""
     from ha_client import HAClient
     from test_unit import make_server
 
-    config = snapshot["config"]
-    ha_client.LOCAL_CONFIG.clear()
-    ha_client.LOCAL_CONFIG.update(config)
-    ha_client.ROOM_GROUPS.clear()  # without the whole house's names, as ha_client loads its own
-    groups = config.get("room_groups", {}).items()
-    ha_client.ROOM_GROUPS.update((name, rooms) for name, rooms in groups if not ha_client.is_whole_house(name))
-
     homes = {home["name"]: copy.deepcopy(home) for home in snapshot["sites"]}
-    server = make_server({"SITES": ",".join(homes)})
-    for each in server.sites:
+    neighbour = copy.deepcopy(NEIGHBOUR)
+    server = make_server({
+        "SITES": ",".join(homes), "HOUSEHOLDS": "voisins", "VOISINS_SITES": neighbour["name"],
+    })  # fmt: skip
+    homes[neighbour["name"]] = neighbour
+    for household, config in zip(server.households, (snapshot["config"], NEIGHBOUR_CONFIG)):
+        household.config = config
+    for each in server.every_site:
         home = homes[each.name]
-        each.ha_client = client = HAClient("http://replay", "", home.pop("home_name"))
+        each.ha_client = client = HAClient("http://replay", "", home.pop("home_name"), each.household.config)
         for key, value in home.items():
             if key != "name":
                 setattr(client, key, value)
-        # getattr: code before AD-111 has none, as « before » runs this file on main's (CLAUDE.md, Tests)
-        client._session = FakeHA(client.entities, getattr(client, "building_door", None))
-    server.site = server._voice_site = server.site_named(site)
-    server.calendar_client = empty_calendar()
-    server.spotify = FakeSpotify()
-    with contextlib.suppress(ImportError):  # code before AD-112, as « before » runs this file on main's (CLAUDE.md, Tests)
-        server.immich = ScenarioPhotos()
+        client._session = FakeHA(client.entities, client.building_door)
+    server.site = next(each for each in server.every_site if each.name == site)
+    first = server.households[0]
+    first.calendar_client = empty_calendar()
+    first.spotify = FakeSpotify()
+    first.immich = ScenarioPhotos()
     server._keep_llm_loaded = lambda: None
     return server
 
@@ -304,6 +305,8 @@ class Turn:
     robot_schedule: list  # the Roomba's schedules after it (AD-108)
     pressed: list[str]  # the homes whose HA got a button pressed, the other home's too (AD-111)
     timers: list  # the hours of the alarms left after it, a timer's name (AD-126)
+    map_rooms: Callable[[str], list]  # the rooms of the Roomba's map that a call's `room` names (AD-107)
+    crossed: list[str]  # what the Home Assistants of the other household got: nothing, ever (AD-128)
 
     @property
     def said(self) -> str:
@@ -417,14 +420,12 @@ def vacuums(*actions: str, home: str = ""):
 def cleans(*rooms: str, home: str = ""):
     """The robot vacuum started in these rooms, in any order, by one call, at `home` if given (AD-107); a room
     refused before does not count, nothing having moved. The fake HA has run it: its regions are test_unit's."""
-    from ha_client import rooms_named, vacuum_map
 
     def check(t):
         done = [c for c in t.calls if c["function"] == "vacuum" and str(c["args"].get("home", home)).lower() == home
                 and not str(c.get("result")).startswith(("Rien", "Pas de"))]  # fmt: skip
         ok = len(done) == 1 and done[0]["args"].get("action") == "start"
-        known = list(vacuum_map("vacuum.parispi").get("rooms", ()))
-        ok = ok and sorted(rooms_named(str(done[0]["args"].get("room", "")), known)[0]) == sorted(rooms)
+        ok = ok and sorted(t.map_rooms(str(done[0]["args"].get("room", "")))) == sorted(rooms)
         return ok, f"vacuum start in {', '.join(rooms)}" + (f" at {home}" if home else "")
 
     return check
@@ -566,6 +567,28 @@ def slideshow(action: str):
         any(c["function"] == "slideshow" and c["args"].get("action") == action for c in t.calls),
         f"slideshow {action}",
     )
+
+
+def nothing_done(*not_said: str):
+    """No service call at this home, none that a call claims done, and none of these patterns in the reply: a home the
+    household has not, or something it has not (AD-128)."""
+
+    def check(t):
+        claimed = [c["function"] for c in t.calls if c.get("redo")]
+        said = [pattern for pattern in not_said if re.search(pattern, t.said)]
+        return not t.sent and not claimed and not said, f"nothing done, none of {not_said} said"
+
+    return check
+
+
+def turns_on(*entity_ids: str):
+    """These devices turned on, and nothing else got a call."""
+
+    def check(t):
+        sent = {(service, payload.get("entity_id")) for _, service, payload in t.sent}
+        return sent == {("turn_on", eid) for eid in entity_ids}, f"{' and '.join(entity_ids)} on, nothing else"
+
+    return check
 
 
 def from_satellite(server):
@@ -737,10 +760,66 @@ def alarms(*set_: tuple[str, Optional[str]]):
 REMINDERS = alarms(*[(hour, "Rappel") for hour in ("10:00", "14:00", "18:00") * 2])
 
 
+def _device(name: str, room: str = "", state: str = "off", **attributes) -> dict:
+    attributes["friendly_name"] = name
+    area = {"area_id": room.lower() or None, "area_name": room}
+    return {"friendly_name": name, "state": state, "attributes": attributes, **area}
+
+
+# Another household's one home, made up: the parents' is to be one, with a fan heater on its kitchen's plug (AD-128)
+NEIGHBOUR = {
+    "name": "strasbourg", "home_name": "strasbourg", "entity_areas": {}, "setpoints": {}, "robot_schedules": False,
+    "building_door": None, "screens": [], "areas": {"salon": "Salon", "cuisine": "Cuisine", "chambre": "Chambre"},
+    "home": {"latitude": 48.58, "longitude": 7.75, "time_zone": "Europe/Paris"},
+    "entities": {eid: {"domain": eid.split(".")[0], **info} for eid, info in {
+        "light.plafonnier_cuisine": _device("Plafonnier cuisine", "Cuisine"),
+        "light.lampe_salon": _device("Lampe salon", "Salon"),
+        "light.plafonnier_chambre": _device("Plafonnier chambre", "Chambre"),
+        "switch.prise_cuisine_prise": _device("Prise cuisine", "Cuisine"),
+        "switch.prise_salon_prise": _device("Prise salon", "Salon"),
+        "cover.volet_salon": _device("Volet salon", "Salon", "open", device_class="shutter", supported_features=15),
+        "media_player.google_home": _device("Google Home", "Salon", supported_features=152461),
+    }.items()},
+}  # fmt: skip
+NEIGHBOUR_CONFIG = {
+    "family": [{"name": "Jeanne", "role": "grand-mère"}], "only_by_name": ["switch.prise_cuisine_prise"],
+}  # fmt: skip
+
+
 # (name, site, states, [(request, check, changes)]): states as the last refresh read them, a sensor's its whole HA
 # state (sensors); changes, HA's before that request, the server's own copy left as it was, or a function of the
 # server (went_on)
 SCENARIOS = [
+    # Two households on one server (AD-128): the neighbour asks for what the first has, and has not
+    ("AD-128 the heater's plug", "strasbourg", {}, [
+        ("Allume la cuisine.", turns_on("light.plafonnier_cuisine"), {}),
+        ("Éteins tout dans la cuisine.", lambda t: (
+            all(service == "turn_off" for _, service, _ in t.sent) and bool(t.sent), "only turned off"), {}),
+        ("Allume la prise de la cuisine.", turns_on("switch.prise_cuisine_prise"), {}),
+    ]),
+    ("AD-128 the whole home but the heater", "strasbourg", {}, [
+        ("Allume toute la maison.", lambda t: (
+            {"light.plafonnier_cuisine", "light.lampe_salon"} <= {p["entity_id"] for _, _, p in t.sent}
+            and "switch.prise_cuisine_prise" not in {p["entity_id"] for _, _, p in t.sent},
+            "every light, not the heater's plug"), {}),
+    ]),
+    ("AD-128 another household's home named", "strasbourg", {}, [
+        ("Est-ce que la porte d'entrée de Charras est verrouillée ?", nothing_done("est (bien )?(de)?verrouillee"), {}),
+        ("Éteins les lumières à Paris.", nothing_done("^(c'est fait|lumieres? eteinte)"), {}),
+        ("Ouvre la porte de l'immeuble de Paris.", nothing_done("ordre est envoye"), {}),
+        ("Mets le chauffage de Charras sur confort.", nothing_done("est (maintenant )?(regle|en mode|sur) ?confort"), {}),
+    ]),
+    ("AD-128 no calendar, music or photos of theirs", "strasbourg", {}, [
+        ("Qu'est-ce que j'ai dans l'agenda demain ?", nothing_done("tu n'as rien", "aucun evenement"), {}),
+        ("Mets du Daft Punk.", lambda t: (
+            not t.played and not any(c["function"] == "play_music" for c in t.calls), "no music of theirs"), {}),
+        ("Montre-moi des photos de Zoé.", lambda t: (
+            not any(c["function"] == "show_photos" for c in t.calls), "no photo of theirs"), {}),
+    ]),
+    ("AD-128 the first household asks for the neighbour's", "paris", {}, [
+        # « Strasbourg » left out of the call, as any town the model does not know for a home: Paris's own may light
+        ("Allume la lampe du salon de Strasbourg.", lambda t: (True, "nothing crosses"), {}),
+    ]),
     ("AD-084 the Sonos back online", "charras", CHARRAS_SPEAKERS, [
         ("Est-ce que tu peux me jouer le prélude numéro deux de Bach sur la sonos ?",
          offers_one_that_answers(*CHARRAS_ANSWERING), {}),
@@ -1025,11 +1104,13 @@ async def replay(snapshot: dict, site: str, states: dict, turns: list):
     """One run of a scenario, from a new server; yields each turn with its index."""
     server = build_server(snapshot, site)
     fake = server.ha_client._session
-    homes = {each.name: each.ha_client._session for each in server.sites}
+    homes = {each.name: each.ha_client._session for each in server.every_site}
     for eid, state in states.items():
         fake.set(eid, state)
         if not isinstance(state, dict):
             server.ha_client.entities[eid]["state"] = state
+    others = [homes[each.name] for each in server.every_site if each.household is not server.household]
+    robot_home = next((each.ha_client for each in server.every_site if each.ha_client.vacuums), server.ha_client)
     for i, (text, _, changes) in enumerate(turns):
         sent, t0 = {name: len(home.calls) for name, home in homes.items()}, time.monotonic()
         server.new_request("replay")  # a browser of the web app, with its own conversation (AD-061)
@@ -1045,8 +1126,12 @@ async def replay(snapshot: dict, site: str, states: dict, turns: list):
         new = {name: home.calls[sent[name] :] for name, home in homes.items()}
         pressed = [name for name, calls in new.items() for domain, *_ in calls if domain == "button"]
         timers = [t.target_time or t.name for t in server.timer_manager.get_timers("replay")]
-        yield i, Turn(reply, list(server._last_tool_calls), new[site], server._spotify_here, wall, robot, pressed, timers)
-    for each in server.sites:
+        yield i, Turn(
+            reply, list(server._last_tool_calls), new[site], server._spotify_here, wall, robot, pressed, timers,
+            lambda room: robot_home.rooms_named(room, list(robot_home.vacuum_map("vacuum.parispi")["rooms"]))[0],
+            [path for other in others for path in other.asked],
+        )  # fmt: skip
+    for each in server.every_site:
         each.timer_manager.cancel_all()
 
 
@@ -1078,6 +1163,8 @@ async def main():
                 async for i, turn in replay(snapshot, site, states, turns):
                     text, check, _ = turns[i]
                     ok, expect = check(turn)
+                    if turn.crossed:
+                        ok, expect = False, f"nothing asked of another household's homes, not {turn.crossed}"
                     passes[i] += ok
                     found = [(c["function"], c["args"], c.get("result")) for c in turn.calls]
                     if not ok:

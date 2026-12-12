@@ -2,12 +2,11 @@
 
 import asyncio
 import contextlib
-import hashlib
 import logging
 import re
+import secrets
 import threading
 import time
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -87,6 +86,11 @@ class _Stream:
             self.data += data
             self.done |= done
             self.made.notify_all()
+
+
+def _file_name() -> str:
+    """A reply's, which is all it takes to hear it: not to be guessed, from its text or its time (AD-128)."""
+    return f"tts_{int(time.time())}_{secrets.token_hex(16)}.flac"
 
 
 class PhononTTS:
@@ -169,7 +173,7 @@ class PhononTTS:
 
     async def synthesize_to_file(self, text: str, output_dir: Path, base_url: str) -> str:
         """Generate a 48 kHz FLAC file and return its URL: the web app's replies."""
-        filename = f"tts_{int(time.time())}_{hashlib.md5(text.encode()).hexdigest()[:8]}.flac"
+        filename = _file_name()
         output_path = output_dir / filename
         # Older replies: the speaker fetched them long ago, and they kept every answer since boot
         for old in output_dir.glob("tts_*"):
@@ -190,7 +194,7 @@ class PhononTTS:
         for name, old in list(self._streams.items()):
             if time.time() - old.created > _REPLY_MAX_AGE:
                 del self._streams[name]
-        name = f"tts_{int(time.time())}_{uuid.uuid4().hex[:8]}.flac"
+        name = _file_name()
         self._streams[name] = stream = _Stream()
         task = asyncio.create_task(self._make(name, stream, text))
         self._tasks.add(task)

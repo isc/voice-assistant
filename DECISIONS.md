@@ -1419,3 +1419,49 @@ This document tracks all architecture and technology decisions made for this pro
 - **Rejected**: saving in the timer's own task or at shutdown only: a reboot or a crash gives no shutdown. An HA speaker when the satellite stays away: the ROADMAP's, left. Giving `TimerManager` the file and the site's callback once: a larger refactor for the same behaviour.
 - **Trade-off**: a timer more than 15 minutes late is not rung at all, the server or its satellite down until then. AD-126 rejected a `date` for `set_alarm` partly because an alarm days ahead was lost at the next restart: no longer so, though reminders stay events, as Ivan asked. `timers.json` holds the browsers' ids, as `push.json` does.
 
+
+## 2026-12-12: Two households on one server
+
+### AD-128: A household owns its homes, its key, its accounts and its files; nothing crosses to another
+- **Context**: Ivan's parents' home (ROADMAP, « A third home ») is to be a third site, but not a third home of his: « faire tous les travaux pour que le voice assistant puisse supporter 2 foyers différents sans les mélanger » (2026-12-12). Since AD-045, every site reached every other (`home`), and the accounts, the family's names, the web key, the history, the push subscriptions and the recordings were the server's: a request from Strasbourg could have set Charras's heating, read Ivan's calendar or shown his photos.
+- **Decision**: a `Household` (`sites.py`) owns one or more sites and all that is not a site's.
+  - `SITES` stays the first household's, its files beside the code and its variables as they were: Ivan's env does not change. `HOUSEHOLDS=parents` adds others: `PARENTS_SITES=strasbourg`, `PARENTS_WEB_UI_KEY`, then `STRASBOURG_HA_URL`… as for any site. The server does not start on a site or a key given to two households, or a household with no site. The satellites' unprefixed password, key and wake words are the first household's alone.
+  - What a task reads goes through the site it serves: `server.spotify`, `.calendar_client`, `.immich`, `.push`, `.exchange_log`, `.recordings` are the active site's household's, None for what it has not. A part of the server written without a thought for this serves the right household, or nothing.
+  - A request reaches `server.sites`, its household's; `server.every_site`, every one, is for what the server does for each (connect, restore, refresh, `/health` from this machine). `site_named`, which `home` and a name said in the entity go through, knows `homes` alone; `_at` raises on another household's site, whatever resolved it; `confirm` honours no other household's button.
+  - A call that names a home the household has not, made up by the model or another household's, in `home` or in its words, runs nothing: « Rien n'a été fait : cette maison est inconnue ici » (`_home_out_of_reach`, in `_refused`, so in dry runs and shortcuts too). Before, an unknown `home` was dropped and the call ran where it was asked. The same words for both: the answer does not say whether such a home exists.
+  - The web app: a request serves its key's household before any route runs (`access_control`); a route finds the rest through it. Without a key as before: this machine and the tailnet are the first household's, this machine's naming any site (tests). Another household's Home Assistant is on the tailnet too: its address, `HA_URL`'s, gets `/tts/` and nothing else; should the name not resolve, the tailnet gets `/tts/` alone until it does. Replies' files now have names that cannot be guessed (they were a time and a hash of the text).
+  - Voice state per site (`Voice`), in place of AD-045's `claim_voice`: an « Ok Nabu » at one home no longer fails while another speaks, Paris and Charras included.
+  - `config.local.json` per household: family, room groups, the vacuum's map, the building's door, and `only_by_name`, the devices turned on only by a request that says their whole name (« Prise cuisine » feeds a fan heater at Strasbourg; « allume la cuisine », « allume tout » leave it off, whatever the model calls). Turning off is not held back.
+  - The nightly review reads the first household only. A journal line of another starts with `[household <name>]`, which `collect.py` drops, unless that household's config says `"nightly_review": true`. Its recordings are off unless it says `recordings_days`.
+- **Audit**, all that outlives a request or that one can reach:
+
+  | What | Whose | How |
+  |---|---|---|
+  | Devices, areas, HA token (`ha_client`), TTS address | site | `Site` |
+  | Conversations (satellite, browsers, tests), timers, radio, last speaker, slideshow | site | `Site` |
+  | Recording, VAD, pipeline state, speakers turned down, tool-call cap | site | `Site.voice`, `Site.tool_semaphore` |
+  | Satellites and their state (`devices`, `_wait_phrases`, `_playing`…) | site | dicts by site name, unique across households |
+  | « Déverrouiller », « Désarmer » buttons (`_offers`) | site | the offer's site checked by `confirm` |
+  | Family, room groups, vacuum map, building door, `only_by_name` | household | `Household.config`, given to its `HAClient`s |
+  | Web key, default site | household | `Household` |
+  | Spotify, its stream, what it plays | first household | None for others; `/spotify/` 404 with their key |
+  | Immich, photos | first household | None for others |
+  | Calendar | household | its own `token.json`, else no calendar tools |
+  | `exchanges.json`, `push.json`, `timers.json`, `recordings/`, `config.local.json`, `token.json` | household | beside the code; others' in `households/<name>/`, mode 700, gitignored |
+  | `/tmp/voice_assistant_tts/`, speech streams, `/tts/photos/` | shared | by name, unguessable; no listing |
+  | Journal | shared, root's | each line of another household tagged; a web key never written |
+  | STT, TTS, LLM, GPU, their queues | shared | no state kept; Ollama's prompt cache changes speed, not answers |
+  | Weather, places, Wikipedia, Openverse | shared | public, nothing kept |
+  | `/api/send`, `/test`, `/api/dry-run`, `/api/listen`, `/api/redo`, `/api/confirm`, `/api/in-effect`, `/api/state`, `/api/timers/cancel`, `/api/music`, `/api/reset-conversation` | key's household | `site` among its homes, else 404 |
+  | `/api/exchanges`, `/api/push`, `/api/sites`, `/recordings/`, `/api/photos/`, `/health` | key's household | through the active site |
+  | `/api/snapshot`, `/api/say` | this machine | as before; the first household's unless `site` names another's |
+  | `/static/`, `/manifest.webmanifest` (no key), `/`, `/sw.js` (any key) | everyone | the app's shell, with no name in it |
+  | Tools with `home`; device, media, timer, weather, picture tools | site, or a home of its household | `_refused`, `_at`; a picture on that home's screens alone |
+  | Calendar, music and photo tools | household's account | not offered without one, and only what is offered runs |
+- **Measured**:
+  - Ivan's homes: their prompt and tools are the same to the byte but two examples of the tools' schemas, which named his family (« chambre Charlie » → « chambre d'amis », « Clémence » → « Paul »). `test_scenarios.py`, 10 runs: 929 of 930 turns before, 930 of 930 after, a turn in 0.69 s then 0.65 (median). `test_hard_cases.py`, 10 runs: 644 of 680 turns before.
+  - A second household, in `test_scenarios.py` (a made-up Strasbourg beside the live homes' snapshot): 12 turns, 10 runs: 120 of 120. No request of one reached the other's Home Assistant, reads included, checked on every turn.
+  - A third prompt costs what the second did. Time to the first token, warm: 0.09 s at the same home again, 0.28 s when Paris and Charras alternate, 0.25 s with Strasbourg in turn (its prompt 3.0K tokens, theirs 6.5K). Ollama keeps the three; one it had dropped took 3.5 s to read.
+- **Rejected**: a second server for them: 3 GB more on a full card. A list of allowed sites checked by each route or tool: the one forgotten leaks; here what forgets has nothing. Telling households apart in the prompt: the model invents arguments. A name for the first household: every file and variable of Ivan's would move. Telling their Home Assistant apart by an address in the env: one more setting to keep true.
+- **Trade-off**: the journal holds both households' transcripts, for root. A request at Paris for « la lampe du salon de Strasbourg » may light Paris's own when the model drops the town, as for any town it does not know. `only_by_name` wants the name in the request itself: « oui » to « La prise cuisine ? » is not enough. The first household's admin, Ivan, can read everything on the machine; what this keeps apart is the assistant, not the server. A browser that opens one household's link, then the other's, keeps the first's shortcuts in its own storage. Another household's Home Assistant is connected in the background at start: down, it holds back nothing here, its devices then unknown until the next refresh (5 min).
+- **Found on the way**: the access log wrote the web key each time a link was opened (29 lines since the journal's start, readable by root); it now writes `k=…`.

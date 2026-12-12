@@ -14,10 +14,7 @@ from ha_client import (
     SCHEDULE_SERVICE,
     Refusal,
     fold,
-    map_rooms,
-    rooms_named,
     rooms_params,
-    vacuum_map,
     wants_whole_home,
 )
 from places import DAYS as WEEK
@@ -79,23 +76,23 @@ def schedule_words(entries: list[dict], plan: dict) -> str:
     return ". ".join(words[:1].upper() + words[1:] for words in said) or "Aucune programmation"
 
 
-def _command(entity_id: str, room: str) -> dict:
+def _command(client, entity_id: str, room: str) -> dict:
     """A start in the rooms said, the whole home for none (or « tout »)."""
     if wants_whole_home(room):
         return {"command": "start"}
-    plan = vacuum_map(entity_id)
-    found = map_rooms(entity_id, room, "l'aspirateur")
+    plan = client.vacuum_map(entity_id)
+    found = client.map_rooms(entity_id, room, "l'aspirateur")
     return {"command": "start", **rooms_params(plan, [plan["rooms"][name] for name in found])}
 
 
-def _without(entity_id: str, entry: dict, room: str) -> dict:
+def _without(client, entity_id: str, entry: dict, room: str) -> dict:
     """An entry's start without the rooms said: « pas la chambre de Zoé », of the whole home its map's other rooms."""
-    plan = vacuum_map(entity_id)
+    plan = client.vacuum_map(entity_id)
     if not (rooms := plan.get("rooms")):
         raise Refusal("l'aspirateur ne connaît pas les pièces, il ne fait que tout le logement")
     names = {region: name for name, region in rooms.items()}
     kept = regions(entry) or list(rooms.values())
-    out, unknown = rooms_named(room, [names[region] for region in kept if region in names])
+    out, unknown = client.rooms_named(room, [names[region] for region in kept if region in names])
     if unknown:
         raise Refusal(f"« {', '.join(unknown)} » n'est pas dans cette programmation")
     if not (kept := [region for region in kept if names.get(region) not in out]):
@@ -121,14 +118,17 @@ def _the_day(entries: list[dict], plan: dict, day: int, at: Optional[str]) -> di
     return split
 
 
-def edit(entries: list[dict], entity_id: str, action: str, args: dict) -> tuple[list[dict], list[dict]]:
+def edit(
+    client, entries: list[dict], entity_id: str, action: str, args: dict
+) -> tuple[list[dict], list[dict]]:
     """The schedule after `action`, and the entries it changed. Raises Refusal."""
-    entries, plan = copy.deepcopy(entries), vacuum_map(entity_id)
+    entries, plan = copy.deepcopy(entries), client.vacuum_map(entity_id)
     day, at = args.get("day"), args.get("time")
     if action == "add":
         hour, minute = time_of(at)
         start = {"day": [day_of(day)], "hour": hour, "min": minute}
-        entry = {"enabled": True, "type": 0, "start": start, "cmd": _command(entity_id, str(args.get("room") or ""))}
+        command = _command(client, entity_id, str(args.get("room") or ""))
+        entry = {"enabled": True, "type": 0, "start": start, "cmd": command}
         return [*entries, entry], [entry]
     if action in ("enable", "disable") and not day:
         on = action == "enable"
@@ -150,9 +150,9 @@ def edit(entries: list[dict], entity_id: str, action: str, args: dict) -> tuple[
         if at:
             entry["start"]["hour"], entry["start"]["min"] = time_of(at)
         if room:
-            entry["cmd"] = _command(entity_id, room)
+            entry["cmd"] = _command(client, entity_id, room)
         if without:
-            entry["cmd"] = _without(entity_id, entry, without)
+            entry["cmd"] = _without(client, entity_id, entry, without)
     return entries, [entry]
 
 
@@ -166,7 +166,7 @@ async def run(client, entity_id: str, args: dict) -> str:
 
     if (now := await service("get")) is None:
         return "Rien n'a été fait : les programmations de l'aspirateur ne se lisent pas"
-    entries, plan = now.get("schedule", []), vacuum_map(entity_id)
+    entries, plan = now.get("schedule", []), client.vacuum_map(entity_id)
     if action == "show":
         held = f" Suspendues jusqu'au {date_words(now['until'])}." if now.get("until") else ""
         return f"Programmations de l'aspirateur : {schedule_words(entries, plan)}.{held}"
@@ -184,7 +184,7 @@ async def run(client, entity_id: str, args: dict) -> str:
             return f"Programmations déjà désactivées, remises le {date_words(until)}"
     else:
         try:
-            new, changed = edit(entries, entity_id, action, args)
+            new, changed = edit(client, entries, entity_id, action, args)
         except Refusal as refusal:
             return f"Rien n'a été fait : {refusal}"
         answer = await service("set", schedule=new) if changed else {"confirmed": True}

@@ -18,9 +18,9 @@ from typing import Awaitable, Callable, Optional
 from aiohttp import WSMsgType, web
 from yarl import URL
 
-from ha_client import LOCAL_CONFIG, quieted
+from ha_client import quieted
 from photos import SIZES
-from sites import Site, site_at_address
+from sites import Household, Site, is_another_s_box, site_at_address
 from spotify import CONTROLS
 from vad import MAX_SECONDS, WAIT_FOR_FOLLOW_UP, WAIT_FOR_SPEECH, SpeechEnd, Transcribed
 
@@ -42,8 +42,10 @@ def page() -> tuple[str, str]:
     return _page((STATIC_DIR / "index.html").stat().st_mtime_ns)
 # Tailscale's address range: the web UI is reached through it, while :8888 also answers on the LAN
 _TAILNET = ipaddress.ip_network("100.64.0.0/10")
-# What speakers fetch, from the LAN or through the Paris relay: TTS replies and the Spotify stream
-_SPEAKER_PATHS = ("/tts/", "/spotify/")
+# What speakers fetch, from the LAN or through the Paris relay: replies, each under a name that cannot be guessed, and
+# the Spotify stream
+_REPLIES = "/tts/"
+_SPEAKER_PATHS = (_REPLIES, "/spotify/")
 # What the LAN may fetch: the speakers' files, and /health for checks
 _LAN_PATHS = (*_SPEAKER_PATHS, "/health")
 # Tailscale Funnel's proxy runs on this machine: the internet arrives from loopback, told apart by these
@@ -90,27 +92,53 @@ def _is_key(given: str | None, key: str) -> bool:
     return bool(key and given) and hmac.compare_digest(given.encode(), key.encode())
 
 
-def access_control(key: str):
+def access_control(server):
     """The LAN sees what speakers fetch; this machine and the tailnet see everything; the internet,
-    through Funnel at /assistant/, sees everything with the key: `?k=<key>` once, then a cookie."""
+    through Funnel at /assistant/, sees everything with the key: `?k=<key>` once, then a cookie.
+
+    « Everything » is a household's: each request serves the one of its key, else the first, before any route reads
+    anything, and a route finds sites, files and accounts through it alone (AD-128)."""
+    households: list[Household] = server.households
+
+    def of_key(given: str | None) -> Optional[Household]:
+        return next((household for household in households if _is_key(given, household.web_ui_key)), None)
+
+    async def check_direct(request) -> None:
+        """Without Funnel, a request is the first household's; refused if it may not have what it asks."""
+        if not is_trusted_client(request.remote):
+            if not request.path.startswith(_LAN_PATHS):
+                raise web.HTTPForbidden(text="Only speaker files are served on the LAN")
+        elif not from_this_machine(request) and not request.path.startswith(_REPLIES):
+            # Another household's Home Assistant, on the tailnet, gets replies there and nothing else
+            try:
+                another_s = await is_another_s_box(households, request.remote)
+            except OSError as e:
+                logger.error(f"{request.remote} refused: another household's Home Assistant cannot be told apart: {e}")
+                raise web.HTTPForbidden(text="Another household's HA_URL does not resolve") from None
+            if another_s:
+                raise web.HTTPForbidden(text="Only replies are served here")
 
     @web.middleware
     async def middleware(request, handler):
+        household = households[0]
         if not _proxied(request):
-            if request.path.startswith(_LAN_PATHS) or is_trusted_client(request.remote):
-                return await handler(request)
-            raise web.HTTPForbidden(text="Only speaker files are served on the LAN")
-        if request.path.startswith(_INSTALL_PATHS) or _is_key(request.cookies.get(KEY_COOKIE), key):
-            return await handler(request)
-        if _is_key(request.query.get("k"), key):
-            # The same page without the key in its address. Relative, as is the cookie (no Path: the
-            # browser scopes it to /assistant), since Funnel strips that prefix before we see the request
-            response = web.HTTPFound(request.rel_url.name or "./")
-            response.set_cookie(
-                KEY_COOKIE, key, path="", max_age=365 * 86400, secure=True, httponly=True, samesite="Lax"
-            )
-            raise response
-        raise web.HTTPUnauthorized(text="Ouvrez le lien avec la clé")
+            await check_direct(request)
+        elif not request.path.startswith(_INSTALL_PATHS):
+            household = of_key(request.cookies.get(KEY_COOKIE))
+            # A household's link opened where another's was: the link opened wins
+            if (linked := of_key(request.query.get("k"))) not in (None, household):
+                # The same page without the key in its address. Relative, as is the cookie (no Path: the
+                # browser scopes it to /assistant), since Funnel strips that prefix before we see the request
+                response = web.HTTPFound(request.rel_url.name or "./")
+                response.set_cookie(
+                    KEY_COOKIE, linked.web_ui_key, path="", max_age=365 * 86400, secure=True, httponly=True,
+                    samesite="Lax",
+                )  # fmt: skip
+                raise response
+            if not household:
+                raise web.HTTPUnauthorized(text="Ouvrez le lien avec la clé")
+        server.site = household.voice_site
+        return await handler(request)
 
     return middleware
 
@@ -328,8 +356,7 @@ class ExchangeLog:
 
 def setup_routes(app, server):
     """Register web UI routes on an aiohttp app."""
-    # Empty: nothing answers through Funnel
-    app.middlewares.extend([cross_site_guard, access_control(os.environ.get("WEB_UI_KEY", ""))])
+    app.middlewares.extend([cross_site_guard, access_control(server)])
 
     async def read_text(request) -> str:
         """The prompt of a text request; the request then serves the site it names, if any.
@@ -348,10 +375,12 @@ def setup_routes(app, server):
         server.new_request(_client(params), _funnel_address(request), from_this_machine(request))
 
     async def use_site(request, body: dict) -> None:
-        """Serve the site the request names, else the one it comes from, for this request only: a
-        conversation at another site goes on."""
+        """Serve the site the request names, among those of its household, else the one it comes from, for this
+        request only: a conversation at another site goes on. From this machine, any site: a test of another
+        household's, which it then serves (AD-128)."""
         if name := body.get("site"):
-            if not (site := server.site_named(name)):
+            reachable = server.every_site if from_this_machine(request) else server.sites
+            if not (site := server.site_named(str(name), reachable)):
                 raise _json_error(web.HTTPNotFound, f"unknown site {name}")
             server.site = site
         elif site := await here(request):
@@ -561,15 +590,17 @@ def setup_routes(app, server):
 
     async def handle_snapshot(request):
         """Each home's devices as this server knows them, and the local config, which test_scenarios.py replays
-        conversations against. This machine only: the config has the family's details."""
+        conversations against: the first household's, or that of ?site=…. This machine only: the config has the
+        family's details."""
         if not from_this_machine(request):
             raise web.HTTPForbidden(text="This machine only")
+        await use_site(request, dict(request.query))
         homes = [
             {"name": site.name, **{key: getattr(site.ha_client, key) for key in _SNAPSHOT}}
             for site in server.sites
             if site.ha_client
         ]
-        return web.json_response({"sites": homes, "config": LOCAL_CONFIG})
+        return web.json_response({"sites": homes, "config": server.household.config})
 
     async def handle_reset_conversation(request):
         """Clear a site's tests' conversation ({"site": …}, else the default), for tests (AD-047)."""
@@ -598,7 +629,9 @@ def setup_routes(app, server):
         ESP and calendar are reported but optional (don't affect the verdict).
         LLM is checked by configuration only — not pinged, to avoid token cost.
         The STT on the CPU is `degraded` but still 200: slower, working (AD-055).
+        Asked from this machine, every household's homes: a restart is all of theirs. Else those of who asks (AD-128).
         """
+        homes = server.every_site if from_this_machine(request) else server.sites
         # From the server, not `from voice_server import`: the service runs voice_server as __main__,
         # so that import loaded a second copy of the module
         LLM_API_KEY, LLM_MODEL, LLM_URL = server.llm_config
@@ -612,8 +645,9 @@ def setup_routes(app, server):
                 "esp": site.name in server.devices,
                 "timers": len(site.timer_manager.timers),  # a phone's own too (AD-070)
             }
-            for site in server.sites
+            for site in homes
         }
+        satellites = [site.esp_host for site in homes if site.name in server.devices]
         # One home reachable is a working server: the other may be closed for the season
         ha_ready = any(home["ha"] for home in sites.values())
 
@@ -638,16 +672,16 @@ def setup_routes(app, server):
                 "entities": sum(home["entities"] for home in sites.values()),
             },
             "esp": {
-                "connected": bool(server.devices),
-                "device": ", ".join(site.esp_host for site in server.sites if site.name in server.devices) or None,
-                "count": len(server.devices),
+                "connected": bool(satellites),
+                "device": ", ".join(satellites) or None,
+                "count": len(satellites),
             },
             "calendar": {"ready": server.calendar_client is not None},
         }
 
         required_ok = stt_ready and tts_ready and llm_ready and ha_ready
         status = "ok" if required_ok and components["stt"]["device"] == "cuda" else "degraded"
-        timers = [timer for site in server.sites for timer in site.timer_manager.timers.values()]
+        timers = [timer for site in homes for timer in site.timer_manager.timers.values()]
         body = {
             "status": status,
             "components": components,

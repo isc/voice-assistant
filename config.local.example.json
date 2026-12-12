@@ -20,6 +20,13 @@
     "button.comelit_open_door": {"ring": "binary_sensor.comelit_incoming_call"}
   },
 
+  "_only_by_name": "Entities turned on only by a request that says their whole name (AD-128): a plug that feeds a heater, which « allume la cuisine » must leave off.",
+  "only_by_name": ["switch.prise_cuisine"],
+
+  "_household": "In another household's households/<name>/config.local.json only (AD-128): days its voice requests are kept, 0 for none, and whether the nightly review reads its requests.",
+  "recordings_days": 0,
+  "nightly_review": false,
+
   "family": [
     {"name": "Parent 1", "role": "parent"},
     {"name": "Parent 2", "role": "parent"},

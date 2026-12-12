@@ -36,6 +36,7 @@ from aioesphomeapi import (
     MediaPlayerCommand,
     VoiceAssistantConfigurationResponse,
     VoiceAssistantEventType,
+    VoiceAssistantTimerEventType,
     VoiceAssistantWakeWord,
 )
 from aiohttp import web
@@ -43,6 +44,8 @@ from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from opening_hours import ParserError
 
 from ha_client import (
+    LOCAL_CONFIG,
+    fold,
     HAClient,
     asks_every_room,
     asks_heating_on,
@@ -50,7 +53,6 @@ from ha_client import (
     cover_all_the_way,
     cover_kind,
     normalize,
-    rooms_named,
     without_home,
 )
 from images import Picture, is_about
@@ -60,10 +62,11 @@ import llm
 from llm import claims_completed_action, get_tool_definitions
 from places import week
 from recordings import Recordings
-from review.collect import NOISE, interactions
+from review.collect import NOISE, interactions, of_reviewed, reviewed
 import review.nightly as nightly
 from review.nightly import UNSTABLE, compare, failure, new_turns, scores_of
-from sites import load_sites, site_at_address
+import sites
+from sites import load_households, site_at_address
 from vad import FRAME_BYTES, SpeechEnd, level, quiet_speech
 from web_ui import (
     KEY_COOKIE, access_control, cross_site_guard, from_this_machine, is_trusted_client, setup_routes
@@ -162,9 +165,8 @@ def make_server(env=None):
     from voice_server import VoiceAssistantServer
 
     server = VoiceAssistantServer.__new__(VoiceAssistantServer)
-    server.sites = load_sites(env or {})
-    server._voice_site = server.sites[0]
-    server.site = server.sites[0]
+    server.households = load_households(env or {})
+    server.site = server.every_site[0]
     server.devices = {}
     server.device_media_keys = {}
     server.device_media_states = {}
@@ -174,19 +176,11 @@ def make_server(env=None):
     server._followup_by = {}
     server.device_restart_keys = {}
     server._satellite_restarted = {}
-    server._thinking_since = 0.0
-    server.audio_channel_1, server.quiet_mic = bytearray(), None
-    server.is_recording = False
-    server._pipeline_running = False
     server._pending_service_calls = set()
-    server._volume_lock = asyncio.Lock()
     server._spotify_at = None
-    server._tool_semaphore = asyncio.Semaphore(4)
     server._background_tasks = set()
     server._offers = {}
     server._satellite_up = defaultdict(asyncio.Event)
-    server.recording_task = None
-    server.immich = None
     server.warm_llm = MagicMock()  # no LLM to warm; deleted for the real one
     return server
 
@@ -210,6 +204,7 @@ def make_client() -> HAClient:
     client.base_url = "http://fake"
     client.token = "fake"
     client.home_name = ""
+    client.config = LOCAL_CONFIG
     client.entities = dict(FAKE_ENTITIES)
     client.entity_areas = {}
     client.areas = {
@@ -350,7 +345,7 @@ class TestResolveAllEntities(unittest.TestCase):
 
     def setUp(self):
         self.client = make_client()
-        groups = patch.dict("ha_client.ROOM_GROUPS", self.ROOM_GROUPS, clear=True)
+        groups = patch.dict("ha_client.LOCAL_CONFIG", {"room_groups": self.ROOM_GROUPS})
         groups.start()
         self.addCleanup(groups.stop)
 
@@ -1725,7 +1720,7 @@ ROOMBA_MAP = {
 def roomba_map(test):
     """The Roomba's map in config.local.json, and the room group « enfants », for this test."""
     test.enterContext(patch.dict("ha_client.LOCAL_CONFIG", {"vacuum_rooms": {VACUUM: ROOMBA_MAP}}))
-    test.enterContext(patch.dict("ha_client.ROOM_GROUPS", TestResolveAllEntities.ROOM_GROUPS, clear=True))
+    test.enterContext(patch.dict("ha_client.LOCAL_CONFIG", {"room_groups": TestResolveAllEntities.ROOM_GROUPS}))
 
 
 class TestVacuum(unittest.IsolatedAsyncioTestCase):
@@ -1834,7 +1829,7 @@ class TestVacuum(unittest.IsolatedAsyncioTestCase):
             ("cuisine et garage", ["Cuisine"], ["garage"]),
             ("buanderie", [], ["buanderie"]),
         ):
-            self.assertEqual(rooms_named(room, known), (found, unknown), room)
+            self.assertEqual(make_client().rooms_named(room, known), (found, unknown), room)
 
     async def test_started_in_the_rooms_said(self):
         roomba_map(self)
@@ -3716,15 +3711,20 @@ class TestCalendarEvents(unittest.IsolatedAsyncioTestCase):
 # ---------------------------------------------------------------------------
 
 
+def sites_of(env: dict) -> list:
+    (household,) = load_households(env)
+    return household.sites
+
+
 class TestSites(unittest.TestCase):
     def test_single_site_from_unprefixed_settings(self):
-        (site,) = load_sites({"ESP_HOST": "10.0.0.5", "HA_URL": "http://ha:8123", "HA_TOKEN": "t"})
+        (site,) = sites_of({"ESP_HOST": "10.0.0.5", "HA_URL": "http://ha:8123", "HA_TOKEN": "t"})
         self.assertEqual(
             (site.name, site.esp_host, site.esp_port, site.ha_url), ("", "10.0.0.5", 6053, "http://ha:8123")
         )
 
     def test_named_sites(self):
-        paris, charras = load_sites(
+        paris, charras = sites_of(
             {
                 "SITES": "Paris, charras",
                 "ESP_NOISE_PSK": "shared-key",
@@ -3754,10 +3754,10 @@ class TestSiteNames(unittest.TestCase):
     def test_names_must_be_env_prefixes_and_unique(self):
         for sites in ("paris-nord", "paris,paris"):
             with self.assertRaises(ValueError):
-                load_sites({"SITES": sites})
+                load_households({"SITES": sites})
 
     def test_empty_port_is_the_default(self):
-        (site,) = load_sites({"ESP_PORT": ""})
+        (site,) = sites_of({"ESP_PORT": ""})
         self.assertEqual(site.esp_port, 6053)
 
 
@@ -3793,7 +3793,7 @@ class TestSiteAtAddress(unittest.IsolatedAsyncioTestCase):
     """A phone on a home's Wi-Fi reaches Funnel from that home's internet address."""
 
     async def asyncSetUp(self):
-        self.paris, self.charras = load_sites(
+        self.paris, self.charras = sites_of(
             {"SITES": "paris,charras", "PARIS_PUBLIC_HOST": "paris.box", "CHARRAS_PUBLIC_HOST": "charras.box"}
         )
         boxes = {
@@ -3822,7 +3822,7 @@ class TestSiteAtAddress(unittest.IsolatedAsyncioTestCase):
             self.assertIs(await site_at_address(sites, address), site, address)
 
     async def test_no_public_host_never_matches(self):
-        (site,) = load_sites({})
+        (site,) = sites_of({})
         self.assertIsNone(await site_at_address([site], "88.172.28.24"))
 
 
@@ -3840,10 +3840,22 @@ class TestServerSites(unittest.IsolatedAsyncioTestCase):
         server.site = self.paris
         self.assertEqual(len(server.conversation.history), 1)
 
-    def test_one_conversation_at_a_time(self):
-        self.server.is_recording = True
-        self.assertFalse(self.server.claim_voice(self.charras))
-        self.assertTrue(self.server.claim_voice(self.paris))  # its own follow-up
+    async def test_two_satellites_heard_at_once(self):
+        """Each home's request has a state of its own: « Ok Nabu » at Charras while Paris speaks got an error."""
+        server = self.server
+        server.monitor_recording_timeout = AsyncMock()
+        for site in (self.paris, self.charras):
+            with server._serving(site):
+                self.assertEqual(await server.handle_voice_assistant_start(site, "", 0, None, "Ok Nabu"), 0)
+                server.speech = MagicMock(ended=True)  # the VAD left out
+        for site, audio in ((self.paris, b"paris"), (self.charras, b"charras"), (self.paris, b" encore")):
+            with server._serving(site):
+                await server.handle_voice_assistant_audio(site, audio)
+        self.assertEqual((self.paris.voice.audio_buffer, self.charras.voice.audio_buffer), (b"paris encore", b"charras"))
+        with server._serving(self.charras):
+            await server.handle_voice_assistant_stop(self.charras, abort=True)
+        self.assertEqual((self.paris.voice.is_recording, self.charras.voice.is_recording), (True, False))
+        self.assertTrue(server._voice_busy)
 
     async def test_a_web_request_leaves_the_voice_site_alone(self):
         async def web_request():
@@ -3980,8 +3992,6 @@ class TestServerSites(unittest.IsolatedAsyncioTestCase):
         await self.server._announce(api, "http://x/tts/a.flac", "C'est fait.", follow_up=True)  # logged, not raised
 
     async def test_timer_event_goes_to_its_sites_satellite(self):
-        from aioesphomeapi import VoiceAssistantTimerEventType
-
         from timer import Timer
 
         paris_esp, charras_esp = MagicMock(), MagicMock()
@@ -4213,7 +4223,7 @@ class TestLLMLoop(unittest.IsolatedAsyncioTestCase):
         await self.ask()  # a conversation goes on
         with patch("llm.warm_up", AsyncMock()) as warm_up:
             await self.server.handle_voice_assistant_start(self.server.site, "", 1, None, "Okay Nabu")
-            await asyncio.gather(*self.server._background_tasks)
+            await asyncio.gather(*self.server._pending_service_calls)
         await self.ask()
         _, _, warmed, tools = warm_up.await_args.args
         _, _, _, asked, asked_tools = self.completion.await_args_list[0].args
@@ -5547,7 +5557,8 @@ class TestTimersSurviveARestart(unittest.IsolatedAsyncioTestCase):
     def restarted(self):
         """A server started anew, its timers file the same."""
         server = make_server({"SITES": "paris,charras", "PARIS_ESP_HOST": "voice.local"})
-        server._keep_timers(self.path)
+        server.household.directory = self.path.parent
+        server._keep_timers(server.household)
         for site in server.sites:
             self.addCleanup(site.timer_manager.cancel_all)
         server.push = MagicMock(send=AsyncMock(return_value=True))
@@ -5758,7 +5769,9 @@ class TestTimersOnThePhone(unittest.IsolatedAsyncioTestCase):
         from aioesphomeapi import VoiceAssistantTimerEventType as Event
 
         self.Event = Event
-        server = self.server = make_server({"SITES": "paris,charras", "PARIS_PUBLIC_HOST": "paris.box"})
+        server = self.server = make_server({
+            "SITES": "paris,charras", "PARIS_PUBLIC_HOST": "paris.box", "WEB_UI_KEY": "s3cret",
+        })  # fmt: skip
         self.paris = server.sites[0]
 
         async def getaddrinfo(host, port):
@@ -5845,7 +5858,9 @@ class TestTimersOnThePhoneRoutes(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(tmp.cleanup)
         from push import Push
 
-        server = self.server = make_server({"SITES": "paris,charras", "PARIS_PUBLIC_HOST": "paris.box"})
+        server = self.server = make_server({
+            "SITES": "paris,charras", "PARIS_PUBLIC_HOST": "paris.box", "WEB_UI_KEY": "s3cret",
+        })  # fmt: skip
         server.push = Push(Path(tmp.name) / "push.json")
         server.spotify = None
         self.paris = server.sites[0]
@@ -5864,9 +5879,8 @@ class TestTimersOnThePhoneRoutes(unittest.IsolatedAsyncioTestCase):
         patcher = patch.object(asyncio.get_running_loop(), "getaddrinfo", getaddrinfo)
         patcher.start()
         self.addCleanup(patcher.stop)
-        with patch.dict(os.environ, {"WEB_UI_KEY": "s3cret"}):
-            app = web.Application()
-            setup_routes(app, server)
+        app = web.Application()
+        setup_routes(app, server)
         self.client = TestClient(TestServer(app))
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
@@ -5992,7 +6006,7 @@ class TestWebUIThroughFunnel(unittest.IsolatedAsyncioTestCase):
 
     async def call(self, path, headers=None, remote="127.0.0.1", key="s3cret"):
         request = make_mocked_request("GET", path, headers=headers).clone(remote=remote)
-        return await run_middleware(access_control(key), request)
+        return await run_middleware(access_control(make_server({"WEB_UI_KEY": key})), request)
 
     async def test_direct_requests_as_before(self):
         self.assertEqual((await self.call("/api/exchanges")).status, 200)
@@ -6017,6 +6031,513 @@ class TestWebUIThroughFunnel(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cookie.value, "s3cret")
         self.assertTrue(cookie["secure"] and cookie["httponly"])
         self.assertNotIn("Path=", cookie.OutputString())
+
+
+class TestHouseholds(unittest.TestCase):
+    """Who owns which home, read from the environment at start (AD-128)."""
+
+    ENV = {"SITES": "paris,charras", "WEB_UI_KEY": "ours", "HOUSEHOLDS": "voisins", "VOISINS_SITES": "strasbourg"}
+
+    def test_the_first_is_as_before(self):
+        (household,) = load_households({"SITES": "paris,charras", "WEB_UI_KEY": "ours"})
+        self.assertEqual([site.name for site in household.sites], ["paris", "charras"])
+        self.assertEqual((household.name, household.web_ui_key), ("", "ours"))
+        self.assertEqual(household.directory, Path(sites.__file__).parent)
+
+    def test_another_gets_its_own_and_nothing_of_the_first(self):
+        shared = {"ESP_PASSWORD": "pw", "ESP_NOISE_PSK": "psk", "WAKE_WORDS": "okay_nabu", "ESP_PORT": "6054"}
+        ours, theirs = load_households({**self.ENV, **shared, "VOISINS_WEB_UI_KEY": "theirs"})
+        (strasbourg,) = theirs.sites
+        self.assertIs(strasbourg.household, theirs)
+        self.assertEqual((theirs.web_ui_key, theirs.config), ("theirs", {}))
+        self.assertEqual(theirs.directory, ours.directory / "households" / "voisins")
+        self.assertEqual(ours.sites[0].esp_noise_psk, "psk")
+        self.assertEqual((strasbourg.esp_password, strasbourg.esp_noise_psk, strasbourg.wake_words), ("", "", []))
+
+    def test_no_key_lets_nobody_in(self):
+        self.assertEqual(load_households(self.ENV)[1].web_ui_key, "")
+
+    def test_refused_at_start(self):
+        for wrong in (
+            {"VOISINS_SITES": "charras"}, {"VOISINS_SITES": ""}, {"VOISINS_WEB_UI_KEY": "ours"}, {"SITES": ""},
+            {"HOUSEHOLDS": "voisins,voisins"}, {"HOUSEHOLDS": "../voisins"},
+        ):  # fmt: skip
+            with self.assertRaises(ValueError, msg=wrong) as raised:
+                load_households({**self.ENV, **wrong})
+            self.assertNotIn("ours", str(raised.exception))  # a key is a secret
+
+
+KEYS = {"ours": "k-ours", "theirs": "k-theirs"}
+
+
+def two_households(test) -> tuple:
+    """A server of two households: Paris and Charras, with everything, and Strasbourg, with a home alone. Each has its
+    files in a folder of its own, and its devices."""
+    tmp = tempfile.TemporaryDirectory()
+    test.addCleanup(tmp.cleanup)
+    server = make_server({
+        "SITES": "paris,charras", "WEB_UI_KEY": KEYS["ours"], "HOUSEHOLDS": "voisins", "VOISINS_SITES": "strasbourg",
+        "VOISINS_WEB_UI_KEY": KEYS["theirs"], "STRASBOURG_HA_URL": "http://ha-strasbourg.ts.net",
+        "PARIS_PUBLIC_HOST": "paris.box", "STRASBOURG_PUBLIC_HOST": "strasbourg.box",
+    })  # fmt: skip
+    ours, theirs = server.households
+    for household, config in (
+        (ours, {"family": [{"name": "Nora", "role": "child"}], "room_groups": {"enfants": ["Chambre Nora"]}}),
+        (theirs, {"family": [{"name": "Jeanne", "role": "parent"}], "only_by_name": ["switch.prise_cuisine"]}),
+    ):
+        household.directory = Path(tmp.name) / (household.name or "first")
+        household.config = config
+        household.directory.mkdir()
+        server._open_files(household)
+    devices = {
+        "paris": {"lock.paris": ("Porte palière", "locked", "Entrée"), "light.paris": ("Lustre", "off", "Salon")},
+        "charras": {"lock.charras": ("Porte d'entrée", "locked", ""), "cover.charras": ("Volet grenier", "open", "Grenier")},
+        "strasbourg": {
+            "lock.strasbourg": ("Porte du jardin", "locked", ""), "light.cuisine": ("Plafonnier", "off", "Cuisine"),
+            "switch.prise_cuisine": ("Prise cuisine", "off", "Cuisine"),
+        },
+    }  # fmt: skip
+    for site in server.every_site:
+        client = site.ha_client = make_client()
+        client.config, client.home_name = site.household.config, site.name
+        client.areas = {room.lower(): room for _, _, room in devices[site.name].values() if room}
+        client.entities = {
+            eid: {"friendly_name": name, "domain": eid.split(".")[0], "state": state, "attributes": {},
+                  "area_id": room.lower() or None, "area_name": room}
+            for eid, (name, state, room) in devices[site.name].items()
+        }  # fmt: skip
+        for method in ("call_service", "unlock", "disarm", "open_building_door"):
+            setattr(client, method, AsyncMock(return_value="C'est fait"))
+        client.get_entity_state = AsyncMock(return_value={"state": "locked", "attributes": {}})
+        test.addCleanup(site.timer_manager.cancel_all)
+    ours.spotify, ours.calendar_client, ours.immich = MagicMock(), MagicMock(), FakeImmich()
+    return server, *server.every_site
+
+
+def ha_calls(site) -> list:
+    """What a home's Home Assistant was asked, reads too."""
+    client = site.ha_client
+    methods = (client.call_service, client.unlock, client.disarm, client.open_building_door, client.get_entity_state)
+    return [call for method in methods for call in method.await_args_list]
+
+
+class TestNothingCrossesHouseholds(unittest.IsolatedAsyncioTestCase):
+    """A request of one household that tries to reach the other's homes, accounts or words (AD-128)."""
+
+    def setUp(self):
+        self.server, self.paris, self.charras, self.strasbourg = two_households(self)
+
+    async def ask(self, site, function: str, args: dict, browser: str = "phone42", said: str = None):
+        """A call as the model made it, for a request at `site`."""
+        self.server.site = site
+        self.server.new_request(browser)
+        self.server._said = said
+        call = {"function": function, "args": args}
+        call["result"] = await self.server.execute_function(function, args, call)
+        await asyncio.gather(*self.server._pending_service_calls)
+        return call
+
+    async def test_a_home_made_up_is_refused(self):
+        """Every tool that takes `home`, and those whose schema has none: the model invents arguments."""
+        for at, named in ((self.strasbourg, "charras"), (self.strasbourg, " Paris "), (self.paris, "strasbourg"),
+                          (self.paris, "nulle-part")):  # fmt: skip
+            for function, args in (
+                ("lock", {"entity": "porte"}), ("unlock", {"entity": "porte"}), ("get_state", {"entity": "porte"}),
+                ("get_sensor", {"query": "température"}), ("arm_alarm", {"mode": "absence"}), ("disarm_alarm", {}),
+                ("set_heating", {"mode": "Confort"}), ("vacuum", {"action": "start"}), ("open_building_door", {}),
+                ("turn_on", {"entity": "lumières", "room": "Salon"}), ("close_cover", {"entity": "volets"}),
+            ):  # fmt: skip
+                call = await self.ask(at, function, {**args, "home": named})
+                self.assertIn("inconnue ici", call["result"], (function, named))
+                self.assertNotIn("confirm", call)
+        for site in self.server.every_site:
+            self.assertEqual(ha_calls(site), [], site.name)
+        self.assertEqual(self.server._offers, {})
+
+    async def test_a_home_said_in_the_words_is_refused(self):
+        for function, args in (
+            ("lock", {"entity": "porte d'entrée de Charras"}), ("get_state", {"entity": "porte", "room": "Paris"}),
+            ("get_sensor", {"query": "température Charras"}), ("turn_off", {"entity": "lumières", "room": "Paris"}),
+        ):  # fmt: skip
+            call = await self.ask(self.strasbourg, function, args)
+            self.assertIn("inconnue ici", call["result"], function)
+        self.assertEqual([ha_calls(site) for site in self.server.every_site], [[], [], []])
+
+    async def test_the_words_that_refuse_name_no_home(self):
+        for function, args in (("lock", {"entity": "porte", "home": "charras"}), ("open_building_door", {}),
+                               ("vacuum", {"action": "start"}), ("set_heating", {"mode": "Auto"}),
+                               ("disarm_alarm", {}), ("get_state", {"entity": "volet grenier"})):  # fmt: skip
+            result = (await self.ask(self.strasbourg, function, args))["result"]
+            for name in ("paris", "charras", "grenier (", "Nora"):
+                self.assertNotIn(name.lower(), result.lower().replace("volet grenier", ""), function)
+        for site in (self.paris, self.charras):
+            self.assertEqual(ha_calls(site), [])
+
+    async def test_a_device_only_the_other_household_has(self):
+        for at, entity in ((self.strasbourg, "Volet grenier"), (self.paris, "Porte du jardin")):
+            for function in ("get_state", "lock", "close_cover", "turn_off"):
+                await self.ask(at, function, {"entity": entity, "room": "Grenier"})
+                await self.ask(at, function, {"entity": entity})
+        self.assertNotIn("light", [call.args[0] for site in self.server.every_site for call in ha_calls(site)])
+        reached = {str(call) for call in ha_calls(self.charras)}
+        self.assertEqual(reached, set())  # Paris's own requests never named Charras
+
+    async def test_the_first_household_reaches_both_its_homes(self):
+        call = await self.ask(self.paris, "lock", {"entity": "porte", "home": "charras"})
+        self.assertEqual(call["result"], "C'est fait (Charras)")
+        self.assertEqual(self.charras.ha_client.call_service.await_args.args[-1], "lock.charras")
+        call = await self.ask(self.charras, "unlock", {"entity": "porte de Paris"})
+        self.assertEqual(call["confirm"]["target"], "Porte palière · Paris")
+
+    async def test_at_refuses_whatever_resolved_the_home(self):
+        self.server.site = self.strasbourg
+
+        async def work():
+            self.fail("run at another household's home")
+
+        with self.assertRaises(PermissionError):
+            await self.server._at(self.paris, work())
+        self.assertIs(self.server.site, self.strasbourg)
+
+    async def test_a_button_of_the_other_household(self):
+        """The same browser id on both sides: one is chosen by the page, so can be forged."""
+        offer = (await self.ask(self.paris, "unlock", {"entity": "porte"}))["confirm"]["id"]
+        self.server.site = self.strasbourg
+        self.server.new_request("phone42")
+        self.assertIsNone(await self.server.confirm(offer))
+        self.paris.ha_client.unlock.assert_not_awaited()
+        self.server.site = self.charras
+        self.assertIsNotNone(await self.server.confirm(offer))  # its own household's, from either home
+        self.paris.ha_client.unlock.assert_awaited_once()
+
+    async def test_shortcuts(self):
+        calls = [{"function": "lock", "args": {"entity": "porte", "home": "charras"}}]
+        self.server.site = self.strasbourg
+        self.server.new_request("phone42")
+        self.assertEqual(await self.server.in_effect([calls]), [False])
+        reply = await self.server.redo(calls, "Ferme la porte de Charras")
+        self.assertIn("inconnue ici", reply["response"])
+        self.assertIsNone(await self.server.redo([{"function": "play_music", "args": {"query": "bach"}}], "Bach"))
+        self.assertEqual([ha_calls(site) for site in self.server.every_site], [[], [], []])
+
+    def test_prompt_and_tools(self):
+        """Nothing of one household in what the other's model reads."""
+        read = {}
+        for site in self.server.every_site:
+            self.server.site = site
+            tools = self.server._tools()
+            read[site.name] = fold(self.server._system_prompt() + json.dumps(tools, ensure_ascii=False))
+            names = {tool["name"] for tool in tools}
+            accounts = {"play_music", "music_control", "query_calendar", "create_event", "show_photos"}
+            self.assertEqual(accounts & names, set() if site is self.strasbourg else accounts, site.name)
+        for secret in ("charras", "nora", "porte paliere", "lustre", "grenier", '"paris"'):
+            self.assertNotIn(secret, read["strasbourg"])
+        for secret in ("strasbourg", "jeanne", "porte du jardin", "prise cuisine"):
+            self.assertNotIn(secret, read["paris"] + read["charras"])
+        self.assertIn("jeanne", read["strasbourg"])
+        self.assertIn("nora", read["paris"])
+        self.assertIn('"paris", "charras"', read["paris"])  # the `home` parameter's, its own
+
+    def test_a_home_alone_is_offered_no_other(self):
+        self.server.site = self.strasbourg
+        self.assertNotIn('"home"', json.dumps(self.server._tools()))
+
+    async def test_accounts_are_the_first_household_s(self):
+        self.server.site = self.strasbourg
+        for account in ("spotify", "immich", "calendar_client"):
+            self.assertIsNone(getattr(self.server, account), account)
+        for function, args in (
+            ("play_music", {"query": "Bach"}), ("music_control", {"action": "pause"}), ("show_photos", {"query": "mer"}),
+            ("query_calendar", {"start_date": "2026-12-12"}),
+            ("create_event", {"title": "Dentiste", "start_datetime": "2026-12-14 10:00"}),
+        ):  # fmt: skip
+            with contextlib.suppress(AttributeError):  # never offered, hence never run: still nothing reached
+                await self.ask(self.strasbourg, function, args)
+        ours = self.server.households[0]
+        self.assertEqual((ours.spotify.mock_calls, ours.calendar_client.mock_calls, ours.immich.requests), ([], [], []))
+
+    async def test_conversations(self):
+        self.server.site = self.paris
+        self.server.new_request("phone42")
+        self.server.conversation.history.append({"role": "user", "content": "le code est 1234"})
+        self.server.site = self.strasbourg
+        self.assertEqual(self.server.conversation.history, [])
+
+    async def test_timers(self):
+        await self.ask(self.paris, "set_timer", {"duration_minutes": 5, "label": "pâtes"})
+        self.server.site = self.strasbourg
+        self.assertEqual(self.server.timer_manager.get_timers("phone42"), [])
+        (timer,) = self.paris.timer_manager.timers.values()
+        self.assertFalse(await self.server.cancel_timer(timer.id))
+        await self.ask(self.strasbourg, "set_timer", {"duration_minutes": 9, "label": "gratin"})
+        ours, theirs = ((each.directory / "timers.json").read_text() for each in self.server.households)
+        self.assertEqual(self.server.households[1].directory.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(("pâtes" in ours, "gratin" in ours), (True, False))
+        self.assertEqual(("pâtes" in theirs, "gratin" in theirs), (False, True))
+
+    async def test_a_timer_rings_on_its_household_s_browsers(self):
+        ours, theirs = self.server.households
+        ours.push, theirs.push = MagicMock(send=AsyncMock()), MagicMock(send=AsyncMock())
+        await self.ask(self.strasbourg, "set_timer", {"duration_minutes": 5})
+        (timer,) = self.strasbourg.timer_manager.timers.values()
+        timer.satellite = False
+        self.server.site = self.paris  # whatever the task serves
+        finished = VoiceAssistantTimerEventType.VOICE_ASSISTANT_TIMER_FINISHED
+        await self.server._handle_timer_event(self.strasbourg, finished, timer)
+        await asyncio.gather(*self.server._pending_service_calls)
+        theirs.push.send.assert_awaited_once()
+        ours.push.send.assert_not_awaited()
+
+    async def test_the_heater_s_plug(self):
+        """Never by a request for the room or the home; by its own name, yes; off, as anything else."""
+        plug = "switch.prise_cuisine"
+
+        async def reached(function, args, said):
+            self.strasbourg.ha_client.call_service.reset_mock()
+            await self.ask(self.strasbourg, function, args, said=said)
+            return [call.args[2] for call in self.strasbourg.ha_client.call_service.await_args_list]
+
+        for args, said in (
+            ({"entity": "cuisine"}, "allume la cuisine"), ({"entity": "lumières", "room": "Cuisine"}, "allume la cuisine"),
+            ({"entity": "Prise cuisine"}, "allume la cuisine"), ({"entity": "prises", "room": "Cuisine"}, "allume tout"),
+            ({"entity": "prise", "room": "partout"}, "allume toute la maison"),
+            ({"entity": "Prise cuisine", "room": "Cuisine"}, "allume tout dans la cuisine"),
+        ):  # fmt: skip
+            self.assertNotIn(plug, await reached("turn_on", args, said), said)
+        self.assertEqual(await reached("turn_on", {"entity": "Prise cuisine"}, "allume la prise de la cuisine"), [plug])
+        self.assertEqual(await reached("turn_on", {"entity": "Prise cuisine"}, None), [plug])  # its own shortcut
+        self.assertEqual(await reached("turn_off", {"entity": "Prise cuisine"}, "éteins la cuisine"), [plug])
+
+    async def test_log_lines_name_the_other_household(self):
+        """What the nightly review leaves out."""
+        from voice_server import _LogFormat
+
+        record = logging.LogRecord("llm", logging.INFO, "", 0, "un\ndeux", None, None)
+        self.server.new_request()
+        self.server.site = self.paris
+        self.assertEqual(_LogFormat("%(message)s").format(record), "un\ndeux")
+        self.server.site = self.strasbourg
+        self.assertEqual(_LogFormat("%(message)s").format(record), "[household voisins] un\n[household voisins] deux")
+
+    def test_no_key_in_the_log(self):
+        from voice_server import _LogFormat
+
+        record = logging.LogRecord("aiohttp", logging.INFO, "", 0, '"GET /?k=s3cret&a=1 HTTP/1.1" 302', None, None)
+        self.assertEqual(_LogFormat("%(message)s").format(record), '"GET /?k=…&a=1 HTTP/1.1" 302')
+
+    async def test_their_home_assistant_down_holds_nothing_back(self):
+        """The server starts with the first household's homes connected; the other's are served once they answer."""
+        answered, tried = asyncio.Event(), []
+
+        async def connect(site):
+            tried.append((site.name, self.server.site.name))
+            if site is self.strasbourg:
+                await answered.wait()
+
+        with patch.object(self.server, "_connect_ha", connect), patch.object(self.server, "_recover_media_target") as after:
+            await asyncio.wait_for(self.server.init_ha_clients(), 1)
+            await asyncio.sleep(0)
+            self.assertEqual({name for name, _ in tried}, {"paris", "charras", "strasbourg"})
+            self.assertIn(("strasbourg", "strasbourg"), tried)  # its log lines its own
+            after.assert_not_called()
+            answered.set()
+            await asyncio.gather(*self.server._background_tasks)
+            after.assert_called_once_with(self.strasbourg)
+
+    def test_recordings(self):
+        """The other household's voices: not kept, unless its own setting says how long."""
+        _, theirs = self.server.households
+        self.assertIsNone(theirs.recordings.save(b"\0" * 3200))
+        self.assertFalse((theirs.directory / "recordings").exists())
+        theirs.config = {"recordings_days": 7}
+        self.server._open_files(theirs)
+        self.assertTrue((theirs.directory / "recordings" / theirs.recordings.save(b"\0" * 3200)).is_file())
+        self.assertEqual(theirs.recordings.days, 7)
+
+
+class TestNightlyReviewOfHouseholds(unittest.TestCase):
+    """Another household is read by the nightly review only if its own settings say so (AD-128)."""
+
+    def test_only_those_that_agreed(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("review.collect.LIVE", Path(tmp)):
+            for name, config in (("amis", '{"nightly_review": true}'), ("voisins", "{}"), ("autres", "unreadable"),
+                                 ("cousins", '{"nightly_review": "true"}')):  # fmt: skip
+                (Path(tmp) / "households" / name).mkdir(parents=True)
+                (Path(tmp) / "households" / name / "config.local.json").write_text(config)
+            households = reviewed()
+        self.assertEqual(list(households), ["", "amis"])
+        for line, read in (
+            ('2026-12-12 - INFO - LLM input: "bonjour"', True), ("[household amis] 2026-12-12 - INFO - Réponse", True),
+            ("[household voisins] 2026-12-12 - INFO - Réponse", False),
+        ):  # fmt: skip
+            self.assertEqual(of_reviewed(line, households), read, line)
+
+
+class TestRoutesOfTheKeysHousehold(unittest.IsolatedAsyncioTestCase):
+    """Each route through Funnel, with one household's key then the other's (AD-128)."""
+
+    async def asyncSetUp(self):
+        self.server, self.paris, self.charras, self.strasbourg = two_households(self)
+        self.server.llm_config = ("", "gemma", "http://llm")
+        self.server.stt = self.server.tts = None
+        self.server.households[0].spotify = None
+        self.asked = []
+
+        async def answer(text, source, timings, speak):
+            self.asked.append(self.server.site.name)
+            return {"response": "OK"}
+
+        self.server.answer = answer
+
+        async def getaddrinfo(host, port):
+            address = {"paris.box": "82.67.150.147", "strasbourg.box": "90.1.2.3", "ha-strasbourg.ts.net": "100.90.0.7"}
+            return [(None, None, None, "", (address[host], 0))]
+
+        self.enterContext(patch.object(asyncio.get_running_loop(), "getaddrinfo", getaddrinfo))
+        self.client = await app_client(self, self.server, phone=False)
+
+    def funnel(self, whose: str, address: str = "176.58.90.1") -> dict:
+        return {"Tailscale-Funnel-Request": "?1", "X-Forwarded-For": address, "Cookie": f"{KEY_COOKIE}={KEYS[whose]}"}
+
+    async def get(self, path: str, whose: str, **headers):
+        return await self.client.get(path, headers={**self.funnel(whose), **headers})
+
+    async def post(self, path: str, whose: str, body: dict):
+        return await self.client.post(path, json=body, headers=self.funnel(whose))
+
+    async def test_no_route_serves_a_home_of_the_other_key(self):
+        bodies = {
+            "/api/send": {"text": "bonjour"}, "/test": {"text": "bonjour"}, "/api/dry-run": {"text": "bonjour"},
+            "/api/redo": {"label": "x", "calls": [{"function": "lock", "args": {"entity": "porte"}}]},
+            "/api/confirm": {"offer": "x"}, "/api/in-effect": {"shortcuts": []}, "/api/timers/cancel": {"id": "x"},
+            "/api/reset-conversation": {},
+        }  # fmt: skip
+        for whose, foreign in (("theirs", ("paris", "charras", "Paris ")), ("ours", ("strasbourg",))):
+            for name in foreign:
+                for path, body in bodies.items():
+                    response = await self.post(path, whose, {**body, "site": name, "client": "phone42"})
+                    self.assertEqual(response.status, 404, (path, name))
+                self.assertEqual((await self.get(f"/api/state?site={name}", whose)).status, 404)
+                self.assertEqual((await self.get(f"/api/listen?site={name}", whose)).status, 404)
+        self.assertEqual(self.asked, [])
+        self.assertEqual([ha_calls(site) for site in self.server.every_site], [[], [], []])
+
+    async def test_a_request_that_names_no_home_is_served_at_the_key_s(self):
+        for whose, at in (("theirs", "strasbourg"), ("ours", "paris")):
+            self.assertEqual((await self.post("/api/send", whose, {"text": "bonjour"})).status, 200)
+            self.assertEqual(self.asked.pop(), at)
+            sites = await (await self.get("/api/sites", whose)).json()
+            self.assertEqual(sites["sites"], ["strasbourg"] if whose == "theirs" else ["paris", "charras"])
+            self.assertIsNone(sites["here"])
+
+    async def test_the_internet_address_of_the_other_s_home(self):
+        """A guest at Paris with the neighbour's app: still the neighbour's home."""
+        for whose, address, here in (("theirs", "82.67.150.147", None), ("ours", "82.67.150.147", "paris"),
+                                     ("theirs", "90.1.2.3", "strasbourg"), ("ours", "90.1.2.3", None)):  # fmt: skip
+            response = await self.client.get("/api/sites", headers=self.funnel(whose, address))
+            self.assertEqual((await response.json())["here"], here)
+
+    async def test_history(self):
+        for site, text in ((self.paris, "secret à nous"), (self.strasbourg, "secret à eux")):
+            self.server.site = site
+            self.server.exchange_log.add("web", text, text, "OK", site=site.name)
+        pages = {whose: str(await (await self.get("/api/exchanges", whose)).json()) for whose in KEYS}
+        self.assertEqual(("à nous" in pages["ours"], "à eux" in pages["ours"]), (True, False))
+        self.assertEqual(("à nous" in pages["theirs"], "à eux" in pages["theirs"]), (False, True))
+        etag = (await self.get("/api/exchanges", "ours")).headers["ETag"]
+        self.assertEqual((await self.get("/api/exchanges", "theirs", **{"If-None-Match": etag})).status, 200)
+
+    async def test_recordings_and_photos(self):
+        recording = self.server.households[0].recordings.save(b"\0" * 3200)
+        self.assertEqual((await self.get(f"/recordings/{recording}", "ours")).status, 200)
+        self.assertEqual((await self.get(f"/recordings/{recording}", "theirs")).status, 404)
+        immich = self.server.households[0].immich
+        immich.response = AsyncMock(side_effect=lambda *_: web.Response(text="photo"))
+        photo = "/api/photos/01234567-89ab-cdef-0123-456789abcdef"
+        self.assertEqual((await self.get(photo, "ours")).status, 200)
+        self.assertEqual((await self.get(photo, "theirs")).status, 404)
+        immich.response.assert_awaited_once()
+
+    async def test_timers_and_confirm(self):
+        self.server.site = self.paris
+        self.server.new_request("phone42")
+        await self.server.execute_function("set_timer", {"duration_minutes": 5})
+        (timer,) = self.paris.timer_manager.timers.values()
+        state = await (await self.get("/api/state?client=phone42", "theirs")).json()
+        self.assertEqual((state["timers"], state["music"]), ([], None))
+        self.assertEqual((await self.post("/api/timers/cancel", "theirs", {"id": timer.id})).status, 404)
+        call = {"function": "unlock", "args": {"entity": "porte"}}
+        await self.server.execute_function("unlock", call["args"], call)
+        body = {"offer": call["confirm"]["id"], "client": "phone42"}
+        self.assertEqual((await self.post("/api/confirm", "theirs", body)).status, 410)
+        self.paris.ha_client.unlock.assert_not_awaited()
+        self.assertEqual((await self.post("/api/confirm", "ours", body)).status, 200)
+
+    async def test_push(self):
+        keys = {whose: (await (await self.get("/api/push", whose)).json())["key"] for whose in KEYS}
+        self.assertNotEqual(keys["ours"], keys["theirs"])
+        ours, theirs = self.server.households
+        ours.push, theirs.push = MagicMock(), MagicMock()
+        await self.post("/api/push", "theirs", {"client": "phone42", "subscription": None})
+        theirs.push.unsubscribe.assert_called_once_with("phone42")
+        ours.push.unsubscribe.assert_not_called()
+
+    async def test_music(self):
+        spotify = self.server.households[0].spotify = MagicMock(now_for_app=AsyncMock(return_value={"title": "Bach"}))
+        spotify.pause = AsyncMock()
+        self.server._spotify_at = self.paris, ("ha", "media_player.paris")
+        await self.post("/api/music", "theirs", {"action": "pause"})
+        spotify.pause.assert_not_awaited()
+        for route in (self.server._serve_spotify, self.server._serve_photo):
+            self.server.site = self.strasbourg
+            with self.assertRaises(web.HTTPNotFound):
+                await route(MagicMock())
+        self.assertIsNone((await (await self.get("/api/state", "theirs")).json())["music"])
+
+    async def test_health_and_this_machine_s_routes(self):
+        health = await (await self.get("/health", "theirs")).json()
+        self.assertEqual(list(health["sites"]), ["strasbourg"])
+        self.assertFalse(health["components"]["calendar"]["ready"])
+        self.assertEqual(list((await (await self.get("/health", "ours")).json())["sites"]), ["paris", "charras"])
+        everyone = await (await self.client.get("/health")).json()  # from this machine: the nightly restart asks
+        self.assertEqual(list(everyone["sites"]), ["paris", "charras", "strasbourg"])
+        for whose in KEYS:
+            self.assertEqual((await self.get("/api/snapshot", whose)).status, 403)
+            self.assertEqual((await self.post("/api/say", whose, {"text": "bonjour"})).status, 403)
+
+    async def test_this_machine_tests_either(self):
+        """A development session's curl, the first household's unless it names another's home."""
+        await self.client.post("/api/send", json={"text": "bonjour"})
+        await self.client.post("/api/send", json={"text": "bonjour", "site": "strasbourg"})
+        self.assertEqual(self.asked, ["paris", "strasbourg"])
+        config = (await (await self.client.get("/api/snapshot?site=strasbourg")).json())["config"]
+        self.assertEqual(config["family"][0]["name"], "Jeanne")
+        snapshot = await (await self.client.get("/api/snapshot")).json()
+        self.assertEqual([home["name"] for home in snapshot["sites"]], ["paris", "charras"])
+
+    async def test_a_link_opened_on_a_phone_that_had_the_other(self):
+        response = await self.client.get(f"/?k={KEYS['theirs']}", headers=self.funnel("ours"), allow_redirects=False)
+        self.assertEqual((response.status, response.cookies[KEY_COOKIE].value), (302, KEYS["theirs"]))
+        again = await self.client.get(f"/?k={KEYS['ours']}", headers=self.funnel("ours"), allow_redirects=False)
+        self.assertEqual(again.status, 200)
+        wrong = await self.client.get("/?k=wrong", headers=self.funnel("ours"), allow_redirects=False)
+        self.assertEqual((wrong.status, KEY_COOKIE in wrong.cookies), (200, False))
+
+    async def direct(self, path: str, remote: str) -> int:
+        request = make_mocked_request("GET", path).clone(remote=remote)
+        return (await run_middleware(access_control(self.server), request)).status
+
+    async def test_their_home_assistant_on_the_tailnet_gets_replies_alone(self):
+        for path, theirs, ours in (("/tts/a.flac", 200, 200), ("/api/exchanges", 403, 200), ("/health", 403, 200),
+                                   ("/", 403, 200), ("/spotify/stream.mp3", 403, 200)):  # fmt: skip
+            self.assertEqual(await self.direct(path, "100.90.0.7"), theirs, path)
+            self.assertEqual(await self.direct(path, "100.72.204.126"), ours, path)
+
+    async def test_their_home_assistant_s_name_unresolved(self):
+        with patch("web_ui.is_another_s_box", side_effect=OSError("no such name")):
+            self.assertEqual(await self.direct("/api/exchanges", "100.90.0.7"), 403)
+            self.assertEqual(await self.direct("/tts/a.flac", "100.90.0.7"), 200)
+            self.assertEqual(await self.direct("/api/exchanges", "127.0.0.1"), 200)
 
 
 class TestWebUICrossSite(unittest.IsolatedAsyncioTestCase):
@@ -6061,11 +6582,10 @@ class TestWebUICrossSite(unittest.IsolatedAsyncioTestCase):
     async def test_the_snapshot_this_machine_only(self):
         """The homes' devices and the family, for test_scenarios.py: not through Funnel, which arrives from
         loopback too, even with the key."""
-        server = make_server()
+        server = make_server({"WEB_UI_KEY": "s3cret"})
         server.site.ha_client = make_client()
         app = web.Application()
-        with patch.dict(os.environ, {"WEB_UI_KEY": "s3cret"}):
-            setup_routes(app, server)
+        setup_routes(app, server)
         async with TestClient(TestServer(app)) as client:
             snapshot = await (await client.get("/api/snapshot")).json()
             self.assertIn("light.plafonnier_zoe", snapshot["sites"][0]["entities"])
@@ -6649,8 +7169,7 @@ class TestNightlyTests(unittest.TestCase):
             log = [{"timestamp": f"{day}T14:18:35+01:00", "source": "test", "input": "Éteins la lumière du balcon"},
                    {"timestamp": f"{day}T21:16:02+01:00", "source": "app", "input": "Éteins la terrasse"}]
             (Path(tmp) / "exchanges.json").write_text(json.dumps(log))
-            with patch("review.collect.LIVE", Path(tmp)):
-                self.assertEqual([entry["input"] for entry in interactions(day)], ["Éteins la terrasse"])
+            self.assertEqual([entry["input"] for entry in interactions(day, Path(tmp))], ["Éteins la terrasse"])
 
 
 class TestNightlyList(unittest.TestCase):
@@ -6798,7 +7317,7 @@ class TestCalendarAtStartup(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             self.assertEqual(attempts, 1)  # tried at once, in the background
             google.set()
-            await asyncio.wait_for(server._calendar_task, 1)
+            await asyncio.wait_for(*server._calendar_tasks, 1)
         self.assertEqual(attempts, 2)  # and again until it answers
 
 

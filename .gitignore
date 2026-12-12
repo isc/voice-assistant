@@ -47,3 +47,6 @@ token.json
 
 # Personal config (room names, family members, etc.)
 config.local.json
+
+# The other households' files: config, exchanges, timers, recordings (AD-128)
+households/

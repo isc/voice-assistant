@@ -736,7 +736,7 @@ viewer.addEventListener('keydown', (e) => { const n = {ArrowLeft: -1, ArrowRight
 const SHORTCUTS = 'va.shortcuts';
 try { localStorage.removeItem('va.actions'); } catch {}  // the shortcuts before AD-065, worded as heard
 const STOPWORDS = new Set(['le', 'la', 'les', 'l', 'de', 'du', 'des', 'd', 'chez', 'dans', 'a', 'au', 'aux', 'un', 'une', 'en', 'sur', 'pour']);
-// Accents, articles and plurals aside: « les Volets de la chambre de Zoé » and « volet chambre Zoé » are alike
+// Accents, articles and plurals aside: « les Volets de la chambre » and « volet chambre » are alike
 const words = (v) => String(v ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
   .split(/[^a-z0-9]+/).filter((w) => w && !STOPWORDS.has(w)).map((w) => (w.length > 3 ? w.replace(/[sx]$/, '') : w));
 const argsKey = (tc) => Object.entries(tc.args || {}).sort().map(([k, v]) => `${k}=${words(v).join(' ')}`).join(',');

@@ -164,11 +164,48 @@ echo "https://charras-server.tailcef78d.ts.net/assistant/?k=$(sudo sed -n 's/^WE
 
 A new key (edit the line, restart) locks out every device until it opens the new link.
 
+## Another household
+
+One server may serve a second family, which neither sees nor reaches the first (AD-128). It has its own homes, web app
+link, history, timers and names; no music, photos or calendar, which are the first household's accounts. To add
+`parents`, with one home, `strasbourg`:
+
+1. Its folder, which the server otherwise makes at first start:
+
+   ```bash
+   sudo install -d -m 700 /opt/voice-assistant/households/parents
+   ```
+
+   In it, `config.local.json` (see `config.local.example.json`): its `family`, its `room_groups`, the devices never turned
+   on by a request for a room (`"only_by_name": ["switch.prise_cuisine_prise"]`). Its voice requests are not recorded, nor
+   read by the nightly review, unless it agrees and the file says `"recordings_days": 90` and `"nightly_review": true`.
+   A calendar of its own: its `token.json` and `client_secret.json` there.
+2. In `/etc/voice-assistant.env`, backed up first; `SITES` and the rest stay as they are:
+
+   ```bash
+   HOUSEHOLDS=parents
+   PARENTS_SITES=strasbourg
+   PARENTS_WEB_UI_KEY=…        # generated as above, never WEB_UI_KEY's
+   STRASBOURG_HA_URL=http://homeassistant-strasbourg.tailcef78d.ts.net
+   STRASBOURG_HA_TOKEN=…
+   # with a satellite:
+   STRASBOURG_ESP_HOST=…
+   STRASBOURG_ESP_NOISE_PSK=…
+   STRASBOURG_TTS_BASE_URL=…   # where it fetches the replies, ending in /tts/
+   STRASBOURG_PUBLIC_HOST=…    # only to tell a phone at home from one away
+   ```
+
+3. Restart. The server does not start if a site or a key is given twice. `curl -s localhost:8888/health` lists every home;
+   the new link (`…/assistant/?k=<its key>`) shows its own alone.
+4. On the tailnet, its Home Assistant (the address of its `HA_URL`) gets `/tts/` and nothing else from this server. The
+   tailnet's policy has to let it reach port 8888, when a satellite or a speaker there is to play the replies.
+
 ## Environment variables
 
 | Variable | Default | Description |
 |---|---|---|
 | `SITES` | (empty) | Comma-separated homes served by this server (`paris,charras`). Each then reads the satellite and Home Assistant settings below with its name as prefix (`PARIS_HA_URL`, `CHARRAS_ESP_HOST`…); `ESP_PORT`, `ESP_PASSWORD`, `ESP_NOISE_PSK`, `WAKE_WORDS` may stay unprefixed, shared. Empty: one site, unprefixed settings |
+| `HOUSEHOLDS` | (empty) | Comma-separated other households (`parents`), kept apart from `SITES`'s (AD-128, « Another household » below). Each reads `<NAME>_SITES` and `<NAME>_WEB_UI_KEY`; its sites, their own prefixed variables, the satellite's password, key and wake words included |
 | `ESP_HOST` | (empty) | ESPHome device IP or `name.local` (resolved by mDNS); empty for a site without satellite |
 | `ESP_PORT` | `6053` | ESPHome native API port |
 | `ESP_PASSWORD` | (empty) | Legacy password auth |

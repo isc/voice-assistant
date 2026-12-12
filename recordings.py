@@ -11,7 +11,6 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-RECORDINGS_DIR = Path(__file__).parent / "recordings"
 # Days kept; 0 turns recording off
 try:
     RECORDINGS_DAYS = max(0, int(os.environ.get("RECORDINGS_DAYS", "90")))  # negative deleted today's too
@@ -22,7 +21,7 @@ except ValueError:
 class Recordings:
     """One folder per day, each request a WAV and a JSON of what became of it. Folders past retention are deleted."""
 
-    def __init__(self, directory: Path = RECORDINGS_DIR, days: int = RECORDINGS_DAYS):
+    def __init__(self, directory: Path, days: int):
         self.directory = directory
         self.days = days
         if days:

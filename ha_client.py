@@ -5,16 +5,17 @@ Handles entity discovery with area grouping, fuzzy matching, and service calls.
 
 import asyncio
 import contextlib
+import copy
 import difflib
 import json
 import logging
-import os
 import re
 import time
 import unicodedata
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from functools import partial
+from pathlib import Path
 from typing import Optional
 
 import aiohttp
@@ -43,16 +44,19 @@ SUPPORTED_DOMAINS = {
 # French stopwords to strip for fuzzy matching
 STOPWORDS = {"le", "la", "les", "l", "du", "de", "des", "un", "une", "d"}
 
-# Room groups for multi-room commands — loaded from config.local.json (gitignored)
-_CONFIG_PATH = os.path.join(os.path.dirname(__file__), "config.local.json")
-try:
-    with open(_CONFIG_PATH) as _f:
-        _local_config = json.load(_f)
-    ROOM_GROUPS: dict[str, list[str]] = _local_config.get("room_groups", {})
-    LOCAL_CONFIG = _local_config
-except (FileNotFoundError, PermissionError):  # root's on the server: the nightly tests run as ivan (AD-085)
-    ROOM_GROUPS = {}
-    LOCAL_CONFIG = {}
+
+
+def read_config(path: Path) -> dict:
+    """A household's config.local.json (gitignored): its family, its groups of rooms, its robot's map… Empty when there
+    is none, or it is root's, the nightly tests running as ivan (AD-085)."""
+    try:
+        return json.loads(path.read_text())
+    except (FileNotFoundError, PermissionError):
+        return {}
+
+
+# The first household's; another has its own, which its homes' clients are given (AD-128)
+LOCAL_CONFIG = read_config(Path(__file__).parent / "config.local.json")
 
 
 class ToolResult(str):
@@ -177,48 +181,8 @@ def cover_all_the_way(text: str) -> Optional[str]:
     return "open_cover" if opens else "close_cover"
 
 
-def _group_rooms(room: str) -> Optional[list[str]]:
-    """The rooms of the group a room names, also said with more words (« les chambres des enfants »)."""
-    room_words = set(normalize(room).split())
-    return next((rooms for name, rooms in ROOM_GROUPS.items() if set(normalize(name).split()) <= room_words), None)
-
-
-# Built in, whatever an older config.local.json still lists for them
-for _name in [name for name in ROOM_GROUPS if is_whole_house(name)]:
-    del ROOM_GROUPS[_name]
-
 # Several said in one: « la cuisine et le salon », « cuisine, salon »; devices too, « Douche, Lavabo » (AD-125)
 _LIST = re.compile(r",|\bet\b|&|\+", re.IGNORECASE)
-
-
-def rooms_named(room: str, known: list[str]) -> tuple[list[str], list[str]]:
-    """The rooms of `known` a room argument names, in its order, and its parts that name none (AD-107). Parts are
-    split on « , » and « et », a group (« enfants ») is its rooms, and a part is the room so named, else each one
-    _area_matches finds: « chambre » is every bedroom, « salle de bain de Zoé » the one bathroom the robot knows."""
-    known_norm = {name: normalize(name) for name in known}
-    found, unknown = [], []
-    for part in _LIST.split(room):
-        for said in _group_rooms(part) or [part]:
-            if not (norm := normalize(said)):
-                continue
-            exact = [name for name, each in known_norm.items() if each == norm]
-            matched = exact or [name for name, each in known_norm.items() if _area_matches(each, norm)]
-            found += [name for name in matched if name not in found]
-            if not matched:
-                unknown.append(said.strip())
-    return found, unknown
-
-
-def building_doors() -> dict:
-    """The buttons that open a building's street door (config.local.json's `building_doors`, AD-111), each with the
-    sensor a ring at the flat's intercom turns on: Paris's Comelit board, home-infra paris/README.md."""
-    return LOCAL_CONFIG.get("building_doors", {})
-
-
-def vacuum_map(entity_id: str) -> dict:
-    """The map a robot vacuum cleans rooms of (config.local.json's `vacuum_rooms`, AD-107): its ids in iRobot's app,
-    and each room's region on it. Empty: it cleans only the whole home."""
-    return LOCAL_CONFIG.get("vacuum_rooms", {}).get(entity_id, {})
 
 
 class Refusal(Exception):
@@ -228,16 +192,6 @@ class Refusal(Exception):
 def wants_whole_home(room: Optional[str]) -> bool:
     """No room, or the home itself said (« partout », « tout le logement », « l'appartement »)."""
     return not room or is_whole_house(room) or asks_every_room(room)
-
-
-def map_rooms(entity_id: str, room: str, name: str) -> list[str]:
-    """The rooms of a robot vacuum's map a room argument names (AD-107); raises Refusal, said with its `name`."""
-    if not (regions := vacuum_map(entity_id).get("rooms")):
-        raise Refusal(f"{name} ne connaît pas les pièces, il ne fait que tout le logement")
-    rooms, unknown = rooms_named(room, list(regions))
-    if unknown or not rooms:
-        raise Refusal(f"{name} ne connaît pas « {', '.join(unknown) or room} ». Ses pièces : {', '.join(regions)}")
-    return rooms
 
 
 def rooms_params(plan: dict, regions: list[str]) -> dict:
@@ -392,10 +346,11 @@ def cover_kind(info: dict) -> Optional[str]:
 class HAClient:
     """Home Assistant REST API client with area-based entity discovery."""
 
-    def __init__(self, base_url: str, token: str, home: str = ""):
+    def __init__(self, base_url: str, token: str, home: str, config: dict):
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.home_name = home  # the site's name, left out of device names
+        self.config = config  # its household's config.local.json, never another's (AD-128)
         # entity_id -> {friendly_name, domain, state, attributes, area_id, area_name}
         self.entities: dict[str, dict] = {}
         self.areas: dict[str, str] = {}  # area_id -> area_name
@@ -620,11 +575,12 @@ class HAClient:
             if left_out:
                 logger.info(f"Left out by their name, not hidden in HA: {', '.join(sorted(left_out))}")
 
-        # A building's street door: by the button config.local.json names, never by HA's buttons, of which this is the
-        # one the server may press (AD-111)
+        # A building's street door, Paris's Comelit board (home-infra paris/README.md): by the button config.local.json
+        # names with the sensor a ring at the flat turns on, never by HA's buttons, of which this is the one the server
+        # may press (AD-111)
         present = {state["entity_id"] for state in states}
         door = next(
-            ({"button": button, "ring": config.get("ring")} for button, config in building_doors().items()
+            ({"button": button, "ring": config.get("ring")} for button, config in self.config.get("building_doors", {}).items()
              if button in present),
             None,
         )  # fmt: skip
@@ -638,6 +594,66 @@ class HAClient:
             logger.info(f"Screens: {', '.join(screens) or 'none'}")
         if (schedules := await self._loaded(SCHEDULE_SERVICE)) is not None:
             self.robot_schedules = schedules
+
+    @property
+    def room_groups(self) -> dict[str, list[str]]:
+        """Sets of rooms said as one. The whole house's names are built in, whatever the config lists for them."""
+        return {name: rooms for name, rooms in self.config.get("room_groups", {}).items() if not is_whole_house(name)}
+
+    def _group_rooms(self, room: str) -> Optional[list[str]]:
+        """The rooms of the group a room names, also said with more words (« les chambres des enfants »)."""
+        said = set(normalize(room).split())
+        return next((rooms for name, rooms in self.room_groups.items() if set(normalize(name).split()) <= said), None)
+
+    def rooms_named(self, room: str, known: list[str]) -> tuple[list[str], list[str]]:
+        """The rooms of `known` a room argument names, in its order, and its parts that name none (AD-107). Parts are
+        split on « , » and « et », a group (« enfants ») is its rooms, and a part is the room so named, else each one
+        _area_matches finds: « chambre » is every bedroom, « salle de bain de Zoé » the one bathroom the robot knows."""
+        known_norm = {name: normalize(name) for name in known}
+        found, unknown = [], []
+        for part in _LIST.split(room):
+            for said in self._group_rooms(part) or [part]:
+                if not (norm := normalize(said)):
+                    continue
+                exact = [name for name, each in known_norm.items() if each == norm]
+                matched = exact or [name for name, each in known_norm.items() if _area_matches(each, norm)]
+                found += [name for name in matched if name not in found]
+                if not matched:
+                    unknown.append(said.strip())
+        return found, unknown
+
+    def vacuum_map(self, entity_id: str) -> dict:
+        """The map a robot vacuum cleans rooms of (config.local.json's `vacuum_rooms`, AD-107): its ids in iRobot's
+        app, and each room's region on it. Empty: it cleans only the whole home."""
+        return self.config.get("vacuum_rooms", {}).get(entity_id, {})
+
+    def map_rooms(self, entity_id: str, room: str, name: str) -> list[str]:
+        """The rooms of a robot vacuum's map a room argument names (AD-107); raises Refusal, said with its `name`."""
+        if not (regions := self.vacuum_map(entity_id).get("rooms")):
+            raise Refusal(f"{name} ne connaît pas les pièces, il ne fait que tout le logement")
+        rooms, unknown = self.rooms_named(room, list(regions))
+        if unknown or not rooms:
+            raise Refusal(f"{name} ne connaît pas « {', '.join(unknown) or room} ». Ses pièces : {', '.join(regions)}")
+        return rooms
+
+    @property
+    def only_by_name(self) -> set[str]:
+        """The devices turned on only by a request that says their name (config.local.json's `only_by_name`): a plug
+        feeding a fan heater, which « allume la cuisine » must leave off (AD-128)."""
+        return set(self.config.get("only_by_name", []))
+
+    def without_unnamed(self, said: str) -> "HAClient":
+        """This home as a request that says `said` may turn things on in it: without the devices of only_by_name whose
+        whole name it does not hold."""
+        kept_out = {
+            eid for eid in self.only_by_name
+            if eid in self.entities and not words(self.entities[eid]["friendly_name"]) <= words(said)
+        }  # fmt: skip
+        if not kept_out:
+            return self
+        home = copy.copy(self)
+        home.entities = {eid: info for eid, info in self.entities.items() if eid not in kept_out}
+        return home
 
     def get_entity_list_for_prompt(self) -> str:
         """Return entity names grouped by room for the system prompt."""
@@ -669,6 +685,9 @@ class HAClient:
             # none (AD-114)
             if entity_id in self.screens:
                 domain_label = "écran"
+            # Left out, « allume la prise de la cuisine » was told that there was none (AD-128)
+            if entity_id in self.only_by_name:
+                domain_label = "à n'allumer que si on le nomme"
             by_area.setdefault(area, {}).setdefault(domain_label, []).append(info["friendly_name"])
 
         parts = []
@@ -678,8 +697,8 @@ class HAClient:
                 device_parts.append(f"{dtype}: {', '.join(names)}")
             parts.append(f"{area} ({'; '.join(device_parts)})")
         # Append room groups
-        if ROOM_GROUPS:
-            group_parts = [f"{name} = {' + '.join(rooms)}" for name, rooms in ROOM_GROUPS.items()]
+        if groups := self.room_groups:
+            group_parts = [f"{name} = {' + '.join(rooms)}" for name, rooms in groups.items()]
             parts.append(f"Groupes: {', '.join(group_parts)}")
         return ". ".join(parts)
 
@@ -729,7 +748,7 @@ class HAClient:
         """Whether a room is one HA has, a group of them, or the whole house."""
         if not room:
             return False
-        return is_whole_house(room) or self._area_exists(normalize(room)) or _group_rooms(room) is not None
+        return is_whole_house(room) or self._area_exists(normalize(room)) or self._group_rooms(room) is not None
 
     def _area_exists(self, norm_room: str) -> bool:
         """Whether HA knows this area, using the same loose matching as the filter."""
@@ -781,7 +800,7 @@ class HAClient:
             domain_hints = [target_domain]
 
         # Expand room groups (e.g. "enfants" -> ["Chambre Zoé", "Chambre Charlie"])
-        if room and not whole_house and (group_rooms := _group_rooms(room)) is not None:
+        if room and not whole_house and (group_rooms := self._group_rooms(room)) is not None:
             rooms_to_search, is_group = group_rooms, True
 
         # A group sweeps under a name that says a kind of cover: for « ferme les volets des enfants »,
@@ -1049,7 +1068,7 @@ class HAClient:
         rooms = []
         if action == "start" and not wants_whole_home(room):
             try:
-                rooms = map_rooms(entity_id, room, self.display_name(entity_id))
+                rooms = self.map_rooms(entity_id, room, self.display_name(entity_id))
             except Refusal as refusal:
                 return f"Rien n'a été fait : {refusal}"
         if (state := await self.get_entity_state(entity_id)) and state.get("state") in ("unavailable", "unknown"):
@@ -1057,7 +1076,7 @@ class HAClient:
         if state and state.get("state") in wanted:
             return self.vacuum_words(entity_id, state, adverb="déjà")
         if rooms:  # HA's iRobot integration has no room: the command iRobot's app sends, as is (roombapy)
-            plan = vacuum_map(entity_id)
+            plan = self.vacuum_map(entity_id)
             params = rooms_params(plan, [plan["rooms"][each] for each in rooms])
             error = await self._send("vacuum", "send_command", entity_id, command="start", params=params)
         else:

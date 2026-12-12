@@ -55,6 +55,9 @@ measurements in `DECISIONS.md`. Here, only what holds whatever the part.
   Paris's street door, and its button the one ever pressed: Ivan's choice (AD-111).
 - **One server, several homes** (`sites.py`): `ha_client`, `conversation`… are read from the active site; a call that
   names another home runs serving that home (`_at`).
+- **Households never mix** (AD-128): Paris and Charras are one, another family's homes another. A request reaches
+  `server.sites`, never `server.every_site`; a new state, file or account goes on `Site` or `Household`, never on the server
+  or a module; a name of the family never goes into code or prompts shared by all.
 - **A development request is told apart by where it comes from**: from this machine itself (loopback), it acts for real
   but keeps a conversation of its own, which the nightly review leaves out (AD-047, AD-100).
 - **The system prompt is static**: what changes (time, timers, music, a ring at the door) goes in a context message just

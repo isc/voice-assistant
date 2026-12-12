@@ -6,9 +6,12 @@ Run as root: the recordings and the exchange log are root-only. Writes into OUT_
   journal.log        the server's journal for the day, without the HTTP and Spotify streaming noise, nor dry runs
   audio/             the day's WAVs, for a second transcription by Whisper (deleted after the review)
 
+The first household's alone: another's are read only if its own config.local.json says so (`nightly_review`, AD-128).
+
   sudo review/collect.py 2026-10-21 /path/to/out ivan
 """
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -22,15 +25,29 @@ NOISE = ("GET /", "POST /", "Spotify: listener", "Spotify: stream", "TTS stream 
          "[test] ")
 
 
-def interactions(day: str) -> list:
+def reviewed() -> dict[str, Path]:
+    """The folder of each household whose requests are read, by its name: "" is the first. Another is in only when its
+    config.local.json has `"nightly_review": true`: without it, nothing of it leaves its folder (AD-128)."""
+    folders = {"": LIVE}
+    for config in sorted((LIVE / "households").glob("*/config.local.json")):
+        try:
+            agreed = json.loads(config.read_text()).get("nightly_review") is True
+        except (OSError, ValueError, AttributeError):
+            agreed = False
+        if agreed:
+            folders[config.parent.name] = config.parent
+    return folders
+
+
+def interactions(day: str, folder: Path) -> list:
     recordings = {}
-    for details in sorted((LIVE / "recordings" / day).glob("*.json")):
+    for details in sorted((folder / "recordings" / day).glob("*.json")):
         try:
             recordings[f"{day}/{details.stem}.wav"] = json.loads(details.read_text())
         except ValueError:
             pass
     try:
-        log = json.loads((LIVE / "exchanges.json").read_text())
+        log = json.loads((folder / "exchanges.json").read_text())
     except (OSError, ValueError):
         log = []
     merged = []
@@ -47,25 +64,36 @@ def interactions(day: str) -> list:
     return sorted(merged, key=lambda e: e.get("timestamp") or e.get("audio") or "")
 
 
-def journal(day: str) -> str:
+def of_reviewed(line: str, households) -> bool:
+    """Whether a line of the journal may be read: the first household's, which says none, or a reviewed one's."""
+    tag = re.search(r"\[household (\w+)\] ", line)
+    return not tag or tag[1] in households
+
+
+def journal(day: str, households) -> str:
     until = (date.fromisoformat(day) + timedelta(days=1)).isoformat()
     lines = subprocess.run(
         ["journalctl", "-u", "voice-assistant", "--since", day, "--until", until, "--no-pager", "-o", "cat"],
         capture_output=True, text=True, check=True,
     ).stdout.splitlines()
-    return "\n".join(line for line in lines if not any(noise in line for noise in NOISE)) + "\n"
+    kept = (line for line in lines if not any(noise in line for noise in NOISE) and of_reviewed(line, households))
+    return "\n".join(kept) + "\n"
 
 
 def main():
     day, out, owner = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
     (out / "audio").mkdir(parents=True, exist_ok=True)
-    kept = interactions(day)
+    folders = reviewed()
+    kept = []
+    for folder in folders.values():
+        entries = interactions(day, folder)
+        kept += entries
+        # Those of the requests kept: not a test's (AD-100)
+        for wav in {folder / "recordings" / entry["audio"] for entry in entries if entry.get("audio")}:
+            if wav.exists():
+                shutil.copy(wav, out / "audio" / wav.name)
     (out / "interactions.json").write_text(json.dumps(kept, ensure_ascii=False, indent=1, default=str))
-    (out / "journal.log").write_text(journal(day))
-    # Those of the requests kept: not a test's (AD-100)
-    for wav in {LIVE / "recordings" / entry["audio"] for entry in kept if entry.get("audio")}:
-        if wav.exists():
-            shutil.copy(wav, out / "audio" / wav.name)
+    (out / "journal.log").write_text(journal(day, folders))
     for path in [out, *out.rglob("*")]:
         shutil.chown(path, owner, owner)
         path.chmod(0o700 if path.is_dir() else 0o600)

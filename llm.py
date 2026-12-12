@@ -277,7 +277,7 @@ def get_tool_definitions(
                     "properties": {
                         "event": {
                             "type": "string",
-                            "description": "Titre de l'événement à modifier, tel quel (ex: Déjeuner avec Clémence)",
+                            "description": "Titre de l'événement à modifier, tel quel (ex: Déjeuner avec Paul)",
                         },
                         "date": {
                             "type": "string",
@@ -550,9 +550,11 @@ def get_tool_definitions(
         description = f"La maison, seulement si la demande en nomme une{said}"
         return {"home": {"type": "string", "enum": list(homes), "description": description}}
 
+    # The examples name this household's own homes, never another's (AD-128)
+    at_home, other_home = (f"à {homes[0].capitalize()}", homes[-1].capitalize()) if homes else ("", "")
     # Its door from this one, its heating; `home` for the tools that name no device (AD-109)
     elsewhere = home_param(", comme pour get_state")
-    home = home_param(" (« à Paris »)")
+    home = home_param(f" (« {at_home} »)")
 
     # No lock, no tool. Unlocking only proposes: a tap in the web app confirms, and the satellite refuses (AD-068)
     lock_tools = []
@@ -758,7 +760,7 @@ def get_tool_definitions(
                     "entity": {"type": "string", "description": "Nom de l'appareil"},
                     "room": {
                         "type": "string",
-                        "description": "Pièce ou groupe (ex: chambre Charlie, salon, enfants, partout)",
+                        "description": "Pièce ou groupe (ex: chambre d'amis, salon, enfants, partout)",
                     },
                     "brightness": {
                         "type": "integer",
@@ -862,7 +864,7 @@ def get_tool_definitions(
                     "entity": {"type": "string", "description": "Nom de l'appareil"},
                     "room": room_param,
                     **home_param(
-                        " (« la porte de Charras », « à Paris »). Ses appareils ne sont pas dans la liste : entity tel "
+                        f" (« la porte de {other_home} », « {at_home} »). Ses appareils ne sont pas dans la liste : entity tel "
                         "que la demande le dit (« porte », « chauffage »)"
                     ),
                 },
