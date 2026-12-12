@@ -67,5 +67,5 @@ See [INSTALL.md](INSTALL.md) for setup instructions.
 ## Documentation
 
 - [INSTALL.md](INSTALL.md) — installation and configuration
-- [CLAUDE.md](CLAUDE.md) — architecture details, pipeline flow, design patterns
+- [CLAUDE.md](CLAUDE.md) — architecture, what holds everywhere; pipeline flow and design patterns by part in [.claude/rules/](.claude/rules/)
 - [DECISIONS.md](DECISIONS.md) — architecture decision log

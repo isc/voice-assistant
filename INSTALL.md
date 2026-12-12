@@ -13,7 +13,7 @@ systemd).
 - An OpenAI-compatible LLM endpoint: Ollama or llama.cpp locally, or a cloud API
 
 All configuration goes through environment variables, listed in
-[CLAUDE.md](CLAUDE.md#configuration-env-vars); [.env.example](.env.example) is the sample.
+[Environment variables](#environment-variables); [.env.example](.env.example) is the sample.
 
 ## Linux server
 
@@ -163,3 +163,32 @@ echo "https://charras-server.tailcef78d.ts.net/assistant/?k=$(sudo sed -n 's/^WE
 ```
 
 A new key (edit the line, restart) locks out every device until it opens the new link.
+
+## Environment variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `SITES` | (empty) | Comma-separated homes served by this server (`paris,charras`). Each then reads the satellite and Home Assistant settings below with its name as prefix (`PARIS_HA_URL`, `CHARRAS_ESP_HOST`…); `ESP_PORT`, `ESP_PASSWORD`, `ESP_NOISE_PSK`, `WAKE_WORDS` may stay unprefixed, shared. Empty: one site, unprefixed settings |
+| `ESP_HOST` | (empty) | ESPHome device IP or `name.local` (resolved by mDNS); empty for a site without satellite |
+| `ESP_PORT` | `6053` | ESPHome native API port |
+| `ESP_PASSWORD` | (empty) | Legacy password auth |
+| `ESP_NOISE_PSK` | (empty) | Noise encryption key (preferred) |
+| `WAKE_WORDS` | (empty) | Satellite wake words to keep active, by id (`okay_nabu,hey_jarvis`). Only this server can set them (AD-051); it does at each connection, which keeps them past a reflash or a new satellite. Empty leaves the satellite's own |
+| `LLM_URL` | `http://localhost:11434/v1/chat/completions` (Ollama) | OpenAI-compatible endpoint |
+| `LLM_API_KEY` | (empty) | If set, enables cloud mode (bearer auth, provider's default reasoning). Empty on the server |
+| `LLM_MODEL` | (required) | Model name: `gemma4:12b-8k` on the server's Ollama (gemma4:12b with an 8192-token context, see INSTALL.md), e.g. `gpt-5.4-nano` in the cloud |
+| `LLM_REASONING_EFFORT` | `none` local, unset cloud | Reasoning budget for thinking models. Keep `none` locally — thinking costs ~10s/round and empties `content` |
+| `HA_URL` | (required) | Home Assistant URL |
+| `HA_TOKEN` | (empty) | HA long-lived access token |
+| `HTTP_PORT` | `8888` | HTTP server port (TTS files + web UI) |
+| `TTS_BASE_URL` | `http://<LAN IP>:<HTTP_PORT>/tts/` | URL the ESP fetches TTS files from, ending in `/`. Set it when the ESP reaches `/tts/` through a relay on another network |
+| `PUBLIC_HOST` | (empty) | Per site: a name resolving to the home's internet address (its Freebox's `….fbxos.fr`). Through Funnel, a phone on that home's Wi-Fi gets it without choosing (its IPv4, or its IPv6 /64) |
+| `CALENDAR_CREDENTIALS` | `client_secret.json` | Google OAuth credentials file path |
+| `CALENDAR_TOKEN` | `token.json` | Google OAuth token file path |
+| `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` | (empty) | Spotify developer app, for search (client credentials). Music is enabled when go-librespot answers |
+| `SPOTIFY_LIBRESPOT_URL` | `http://127.0.0.1:3678` | go-librespot API |
+| `SPOTIFY_PCM_FIFO` | `/run/go-librespot/pcm` | FIFO go-librespot writes its PCM into |
+| `WEB_UI_KEY` | (empty) | Key of the web UI's link through Tailscale Funnel (`/assistant/?k=<key>`); empty, Funnel gets 401 everywhere |
+| `IMMICH_URL` | `http://localhost:2283` | Immich, for the family's photos (AD-112) |
+| `IMMICH_API_KEY` | (empty) | A key of Immich's with `asset.read`, `asset.view`, `map.read`, `person.read`; empty, no photo tools |
+| `RECORDINGS_DAYS` | `90` | Days voice requests are kept in `recordings/` (one folder per day, mode 700); `0` turns recording off |

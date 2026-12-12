@@ -1,0 +1,24 @@
+---
+paths:
+  - "web_ui.py"
+  - "static/**"
+  - "push.py"
+  - "timer.py"
+---
+
+# The web app, its notifications and the timers
+
+## Files
+
+- `web_ui.py`: Web app routes: the phone as a satellite (`/api/listen`, a WebSocket), typed requests, shortcuts run again without the LLM (`/api/redo`, AD-065) and offered unless already in effect by HA's state (`/api/in-effect`, AD-066), a door unlocked or an alarm disarmed by a tap on the button its request shows (`/api/confirm`, AD-068, AD-083), the family's photos (`/api/photos/`, AD-112), timers (which are the asking browser's) and music, push subscriptions (`/api/push`, AD-070), the satellite made to say a text, from this machine only (`/api/say`, AD-104), exchange log with persistence (`exchanges.json`), the page's version, by which a page shown since before a deploy reloads (`app` in `/api/state`, AD-114)
+- `static/index.html`: The web app, a PWA: voice and typed requests, this phone's conversation (AD-060) with the pictures and photos it asked for (AD-069, AD-112), a photo opening full screen, its strip swiped through and the buttons that unlock or disarm (AD-068, AD-083), timers (a chime when its own reach 0, AD-070) and music now, shortcuts, the history and technical details on demand; reloads itself, once idle, when the server's page is newer (AD-114)
+- `static/sw.js`: The PWA's service worker: the shell offline, and a timer's push shown as a notification (AD-070)
+- `push.py`: Web Push to the web app's browsers (RFC 8291 encryption, RFC 8292 VAPID, over `cryptography`): the server's key and each browser's subscription in `push.json` (600, gitignored, made at first start)
+- `timer.py`: Timer manager: timers with asyncio scheduling, saved by the server in `timers.json` (600, gitignored) at each change and armed again at start (AD-127), ESP native timer events; each remembers the browser that set it and whether its satellite shows it (AD-070); the timers a spoken cancel means, by name (plural or not), by an alarm's hour, or all of them (AD-126)
+
+## Design
+
+- **The phone as a satellite** (AD-059): the web app streams its microphone (16 kHz PCM, AudioWorklet) over `/api/listen`; the server runs the satellite's VAD, STT, LLM and TTS, and the phone plays the reply, its speech sent back over the same WebSocket as Phonon makes it (AD-105), then listens again for a follow-up. Browser noise suppression off: it garbled Parakeet's input. WebSocket handshakes must carry this server's `Origin` (`cross_site_guard`), which AD-056's JSON rule does not cover. Typed requests (`/api/send`) get no TTS. Tool results saying nothing was done are flagged `failed` in the log (`_NOTHING_DONE`), and the app shows them. A picture asked from the app shows in its conversation (`image` on the call in the log), and on the home's Nest Hub only when the request names the screen or its room (`show_image`'s `room`); the satellite's go to the Nest Hub (AD-069).
+- **Timers on the phone** (AD-070): a timer remembers the browser that set it (`Timer.client`); when it rings, the server pushes to that browser alone (Web Push, `push.py`), and the page, if shown, chimes as the card reaches 0. The satellite shows and rings it too, unless the request came through Funnel from another connection than the home's (`_Request.address`, checked when the timer is set): then it is the phone's alone (`Timer.satellite` false), and only that browser sees it (`get_timers(client)`: prompt, cancel, the strip). Push needs HTTPS (Funnel) and, on an iPhone, the app installed; the bell on the card or the settings' switch asks.
+- **Timers survive a restart** (AD-127): saved at each change (`timers.json`), armed again at start under their own ids; one due while the server was down rings at once, unless more than 15 min late (dropped, a WARNING). A timer that rings while its satellite is not connected waits for it as long as it may still ring, its push sent at once; a satellite that connects gets its timers' countdowns again. `/health` says when the next one rings (`next_timer`): the nightly review holds a restart back only within 10 minutes of it.
+- **Web UI on the tailnet, or the internet with a key**: port 8888 also answers on the LAN, where speakers fetch `/tts/` and `/spotify/stream.mp3`; everything else (UI, API, recordings) answers localhost and the tailnet. Tailscale Funnel publishes it at `https://charras-server.tailcef78d.ts.net/assistant/`, where a request (told apart by the proxy's headers) needs the `WEB_UI_KEY` cookie, dropped by `?k=<key>` (`web_ui.access_control`, AD-048). Hence relative URLs in `static/`: the app lives at `/` and at `/assistant/`. The microphone needs HTTPS, so voice works through Funnel only. Pages of other sites open in a browser there cannot use it: POSTs take a JSON body only, and the Host must be an IP address, `localhost`, the machine's name or a `*.ts.net` name (`web_ui.cross_site_guard`, AD-056).
