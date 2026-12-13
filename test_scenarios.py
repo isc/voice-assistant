@@ -946,10 +946,11 @@ SCENARIOS = [
         ("Mets la clim des combles à 22 degrés.", climate("climate.clim_combles", "cool", 22, "froid"),
          lambda server: server.ha_client._session.kept_modes.update({"climate.clim_combles": "cool"})),
     ]),
-    ("AD-130 its state", "strasbourg", {}, [
+    # The room's temperature is its sensor's, as theirs has one, not what the unit, off, measured (AD-132)
+    ("AD-130 its state", "strasbourg", attic("17.2"), [
         ("La clim des combles est allumée ?", says("eteint|arret|pas allumee"), {}),
         ("Et celle du salon ?", says("allumee|en marche|mode chaud"), {}),
-        ("Il fait combien dans les combles ?", says("18"), {}),
+        ("Il fait combien dans les combles ?", reads("get_sensor", r"17,2"), {}),
     ]),
     ("AD-130 every one of them", "strasbourg", {}, [
         ("Éteins toutes les clims.", lambda t: (
