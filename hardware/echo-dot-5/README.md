@@ -38,18 +38,28 @@ unnecessary.
   it yet: parity with the model without clock first, then the display, through Amazon's own display
   service, which has a clock face and raw pixel writes. TECHO5 Dot does not list it. Same SoC and
   boot chain as `cannoli`: a port, not a new hole to find (**inferred**).
-- **Amazon's update of 2026-11-25 is the risk**: Fire OS 6575.1, build 8888, for both models
-  (**from** FTVDB). Everything above is built for build 8349 (2026-10-27). Units on 8149 unlock as
-  they are, older ones take a one-way upgrade to 8349 first, and on 8888 TECHO5's installer stops
-  with nothing written. Whether 8888 closes the hole or is only untried is not known: an owner
-  asked on 2026-12-09 (techo5-dot issue 105), no answer yet. Both projects say to keep a unit off
-  Wi-Fi until it is installed.
+- **Amazon's update of 2026-11-25 does not close it** on the model without clock: Fire OS 6575.1, build 8888,
+  ships the same boot loader and secure chain as build 8349, byte for byte, and an owner unlocked a unit on 8888
+  by the 8349 route, start to end, no one-way step asked (echo-dot-assist issue 355, 2026-12-11, read
+  2026-12-13). The unit ends on 8349, rooted. TECHO5's installer takes tested builds only, 8888 not among them
+  yet (techo5-dot issue 105). A later update may still close it.
+- **Not all units sound**: on one board with the TAS2764 amplifier, echo-dot-assist's port is silent
+  (issue 354, 2026-12-13); TECHO5 says it handles both makes of amplifier.
 - **What it costs**: three wires, a USB cable, an evening per unit. It keeps the whole device,
   the clock included once supported.
 
-For the household's three units: their build is in the Alexa app (the device's settings, About,
-« Device software version »: `13323246980` is 8349, `13759592580` is 8888). One not yet on 8888
-stays off Wi-Fi until this is settled. The Echo Pop has no exploit (echo-dot-assist issue 188).
+The build is in the Alexa app (the device's settings, About, « Device software version »: `13323246980` is 8349,
+`13759592580` is 8888), and in HA's device registry where the Alexa Devices integration runs. The Echo Pop has no
+exploit (echo-dot-assist issue 188).
+
+**Ivan's parents' six Echos** (their HA's registry, 2026-12-13, all on `13759592580`):
+
+| Echo | Model | Route |
+|---|---|---|
+| Cuisine, Combles | Echo Dot 5th generation, no clock | the one above; no clock to confirm by eye |
+| Chambre sud-est | Echo Dot 3rd generation | only the 2018 model `D9N29T`, not `C78MP8`: the number is under the base |
+| Buanderie | Echo Dot 4th generation **with clock** | none: the 4th generation without clock alone has one |
+| two Echo Flex (Salon, Vestibule) | Echo Flex | none, its boot chain is not cracked (issue 83) |
 
 ## Telling the model without opening it
 
