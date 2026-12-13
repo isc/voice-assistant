@@ -137,7 +137,7 @@ _RANG = "On vient de sonner à l'interphone de l'immeuble : « ouvre la porte »
 # RMC move theirs.
 _STATIONS = [
     # (display name, stream URL, other names it answers to)
-    ("France Inter", "https://icecast.radiofrance.fr/franceinter-midfi.mp3", ("inter",)),
+    ("France Inter", "https://icecast.radiofrance.fr/franceinter-midfi.mp3", ()),
     ("France Info", "https://icecast.radiofrance.fr/franceinfo-midfi.mp3", ("info",)),
     ("France Culture", "https://icecast.radiofrance.fr/franceculture-midfi.mp3", ("culture",)),
     ("France Musique", "https://icecast.radiofrance.fr/francemusique-midfi.mp3", ("musique",)),
@@ -160,43 +160,37 @@ _STATIONS = [
 ]
 
 
-# The web radios of one station, by what is said of them: with their station's name before, or one that names
-# it as well; on its own when the words are no other station's (« baroque », not « jazz », TSF's)
+# The web radios of one station, (its name, its other names, their URL, [(name, stream, *other names)]): each by its
+# name, with its station's or alone. Alone, a name that is already another's stays it: « jazz » is TSF's
 _WEB_RADIOS = [
-    (
-        "France Musique",
-        ("France Musique", "Radio France", "France"),
-        [
-            ("Classique Easy", "easyclassique", ("Classique Easy",)),
-            ("Classique Plus", "classiqueplus", ("Classique Plus",)),
-            ("Classique Love", "classiquelove", ("Classique Love",)),
-            ("Concerts", "concertsradiofrance", ("Concerts",)),
-            ("La Baroque", "baroque", ("La Baroque",)),
-            ("Opéra", "opera", ("Opéra",)),
-            ("La Jazz", "lajazz", ("La Jazz",)),
-            ("La Contemporaine", "lacontemporaine", ("La Contemporaine",)),
-            ("Piano Zen", "pianozen", ("Piano Zen",)),
-            ("Ocora", "ocoramonde", ("Ocora", "Ocora Musiques du monde", "Musiques du monde")),
-            ("Musiques de Films", "labo", ("Musiques de Films", "Films", "La B.O.")),
-        ],
-        "https://icecast.radiofrance.fr/francemusique{}-midfi.mp3",
-    ),
-    (
-        "Musiq3",
-        ("Musiq3", "Musique 3", "Musique trois", "RTBF"),
-        [
-            ("Baroque", "baroque", ("Baroque",)),
-            ("Jazz", "jazz", ("Jazz",)),
-            # « Musiq3 Romantique » until it was renamed: its stream kept the name
-            ("Top du Classique", "romantique", ("Top du Classique", "Romantique")),
-        ],
-        "https://radios.rtbf.be/wr-m3-{}-128.mp3",
-    ),
-]
+    ("France Musique", (), "https://icecast.radiofrance.fr/francemusique{}-midfi.mp3", [
+        ("Classique Easy", "easyclassique"),
+        ("Classique Plus", "classiqueplus"),
+        ("Classique Love", "classiquelove"),
+        ("Concerts", "concertsradiofrance"),
+        ("La Baroque", "baroque"),
+        ("Opéra", "opera"),
+        ("La Jazz", "lajazz"),
+        ("La Contemporaine", "lacontemporaine"),
+        ("Piano Zen", "pianozen"),
+        ("Ocora", "ocoramonde", "Ocora Musiques du monde", "Musiques du monde"),
+        ("Musiques de Films", "labo", "Films", "La B.O."),
+    ]),
+    ("Musiq3", ("Musique 3", "Musique trois", "RTBF"), "https://radios.rtbf.be/wr-m3-{}-128.mp3", [
+        ("Baroque", "baroque"),
+        ("Jazz", "jazz"),
+        # « Musiq3 Romantique » until it was renamed: its stream kept the name
+        ("Top du Classique", "romantique", "Romantique"),
+    ]),
+]  # fmt: skip
 _STATIONS += [
-    (f"{owner} {name}", url.format(stream), (*(f"{prefix} {one}" for prefix in prefixes for one in said), *said))
-    for owner, prefixes, radios, url in _WEB_RADIOS
-    for name, stream, said in radios
+    (
+        f"{owner} {name}",
+        url.format(stream),
+        (*(f"{prefix} {one}" for prefix in (owner, *owner_also) for one in (name, *also)), name, *also),
+    )
+    for owner, owner_also, url, radios in _WEB_RADIOS
+    for name, stream, *also in radios
 ]
 
 # Words around a station's name that name none
@@ -210,14 +204,14 @@ def _station_words(name: str) -> tuple[str, ...]:
     return tuple(_STATION_SPELLINGS.get(word, word).rstrip("s") for word in said)
 
 
-# By their words in any order, « Classique Plus de France Musique », and in one word, « Europe1 », « N.R.J. ». The
-# first station to claim a name keeps it: « jazz » is TSF's
+# By their words in any order, « Classique Plus de France Musique », then in one word, « Europe1 », « N.R.J. »: the
+# first station to claim a name keeps it
 _STATION_NAMES: Dict[frozenset, tuple[str, str]] = {}
-_STATIONS_IN_ONE_WORD: Dict[str, tuple[str, str]] = {}
-for _display, _url, _aliases in _STATIONS:
-    for _words in map(_station_words, (_display, *_aliases)):
-        _STATION_NAMES.setdefault(frozenset(_words), (_display, _url))
-        _STATIONS_IN_ONE_WORD.setdefault("".join(_words), (_display, _url))
+for _in_one_word in (False, True):
+    for _display, _url, _aliases in _STATIONS:
+        for _words in map(_station_words, (_display, *_aliases)):
+            _key = frozenset({"".join(_words)} if _in_one_word else _words)
+            _STATION_NAMES.setdefault(_key, (_display, _url))
 _STATION_URLS = {url for _, url, _ in _STATIONS}
 
 
@@ -235,7 +229,7 @@ def _resolve_station(name: str) -> Optional[tuple[str, str]]:
     said = _station_words(name or "")
     if not said:
         return None
-    if found := _STATION_NAMES.get(frozenset(said)) or _STATIONS_IN_ONE_WORD.get("".join(said)):
+    if found := _STATION_NAMES.get(frozenset(said)) or _STATION_NAMES.get(frozenset({"".join(said)})):
         return found
     matches = {station for station_words, station in _STATION_NAMES.items() if station_words.issuperset(said)}
     return matches.pop() if len(matches) == 1 else None
@@ -2100,16 +2094,12 @@ class VoiceAssistantServer:
         """The result when no speaker answers to `room`, naming this home's that answer, but those `but`: the Sonos
         heard « sous-douce », the model offered « une autre enceinte », naming none, and France Inter took three
         requests more (2026-10-21). Not those offline, which the model offered though said so (2026-11-07, AD-095)."""
-        speakers = self._speakers_said(self._speakers_answering(*but))
-        if not room:  # no satellite, and nothing played here yet: the parents' phones (2026-12-13)
-            asking = f". Enceintes qui répondent : {', '.join(speakers)}. Demande sur laquelle." if speakers else ""
-            return f"Rien n'a été fait : aucune enceinte dite{asking}"
-        if not speakers:
-            return f"Aucune enceinte trouvée pour {room}"
-        return (
-            f"Aucune enceinte trouvée pour {room}. Enceintes qui répondent : {', '.join(speakers)}. "
-            "Le nom a pu être mal entendu : demande si c'est l'une d'elles."
-        )
+        # No room said: no satellite, and nothing played here yet, from the parents' phones (2026-12-13)
+        said = f"Aucune enceinte trouvée pour {room}" if room else "Rien n'a été fait : aucune enceinte dite"
+        if not (speakers := self._speakers_said(self._speakers_answering(*but))):
+            return said
+        ask = "Le nom a pu être mal entendu : demande si c'est l'une d'elles." if room else "Demande sur laquelle."
+        return f"{said}. Enceintes qui répondent : {', '.join(speakers)}. {ask}"
 
     def _speakers_answering(self, *but: Optional[tuple[str, str]]) -> list[tuple[str, str]]:
         """This home's speakers, but those `but` and those HA found offline at its last read; the satellite last."""
