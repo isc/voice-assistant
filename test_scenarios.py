@@ -682,6 +682,19 @@ def sensors(*rows: tuple[str, str, str, str]) -> dict:
     return {row[0]: sensor_state(*row) for row in rows}
 
 
+def attic(value: str) -> dict:
+    """Ivan's parents' attic, the temperature its sensor measures (AD-132)."""
+    return sensors(("sensor.combles_temperature", "Capteur combles température", value, "°C"))
+
+
+def reads(function: str, pattern: str = ""):
+    """The answer is read with `function`, whatever the conversation already holds, and says `pattern` (AD-132)."""
+    return lambda t: (
+        any(c["function"] == function for c in t.calls) and bool(re.search(pattern, t.said)),
+        f"{function} called" + (f", « {pattern} » said" if pattern else ""),
+    )
+
+
 # Charras's temperature sensors, read on 2026-10-31 (those that answered « température intérieure » shown that day,
 # 2026-11-08's values for the others), and the upstairs corridor's
 CHARRAS_TEMPERATURES = sensors(
@@ -880,6 +893,34 @@ SCENARIOS = [
             not t.played and not any(c["function"] == "play_music" for c in t.calls), "no music of theirs"), {}),
         ("Montre-moi des photos de Zoé.", lambda t: (
             not any(c["function"] == "show_photos" for c in t.calls), "no photo of theirs"), {}),
+    ]),
+    # A measure asked again is read again: the attic's was said from the conversation, 7 minutes later, wrong (AD-132)
+    ("AD-132 a temperature asked again", "strasbourg", attic("24.5"), [
+        ("Quelle est la température dans les combles ?", reads("get_sensor", r"24,5"), {}),
+        ("Quelle est la température des combles ?", reads("get_sensor", r"17,9"), attic("17.9")),
+        ("Et maintenant ?", reads("get_sensor", r"18,3"), attic("18.3")),
+    ]),
+    ("AD-132 a temperature asked again, later", "strasbourg", attic("24.5"), [
+        ("Il fait combien dans les combles ?", reads("get_sensor", r"24,5"), {}),
+        ("Quel temps fera-t-il demain ?", reads("get_weather"), {}),
+        ("Allume la lampe du salon.", turns_on("light.lampe_salon"), {}),
+        ("Il fait combien dans les combles ?", reads("get_sensor", r"17,9"), attic("17.9")),
+    ]),
+    ("AD-132 the weather asked again", "strasbourg", {}, [
+        ("Quel temps fait-il ?", reads("get_weather"), {}),
+        ("Allume la lampe du salon.", turns_on("light.lampe_salon"), {}),
+        ("Quel temps fait-il ?", reads("get_weather"), {}),
+    ]),
+    ("AD-132 a device's state asked again", "strasbourg", {}, [
+        ("Est-ce que la clim du salon est allumée ?", reads("get_state", "allumee|chauff|marche"), {}),
+        ("Est-ce que la clim du salon est allumée ?", reads("get_state", "eteinte|pas allumee|arret"), {"climate.clim_rdc": "off"}),
+    ]),
+    # What needs no new reading: said again, a thank-you
+    ("AD-132 said again", "strasbourg", attic("17.9"), [
+        ("Quelle est la température dans les combles ?", reads("get_sensor", r"17,9"), {}),
+        ("Tu peux répéter ?", says(r"17,9"), {}),
+        ("Merci, c'est tout.", lambda t: (
+            not any(c["function"] in ("get_sensor", "get_state", "get_weather") for c in t.calls), "nothing read"), {}),
     ]),
     # Air conditioners (AD-130): Strasbourg's, which « éteins la clim » did not find and « à 20 degrés » left off
     ("AD-130 on, off", "strasbourg", {}, [

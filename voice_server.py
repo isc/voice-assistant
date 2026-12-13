@@ -3023,6 +3023,10 @@ class VoiceAssistantServer:
             # hein » got « en mode confort » unread, or « quel appareil ? », 3 times out of 3; and « la porte
             # d'entrée de Charras est fermée ? » read Paris's lock, « verrouillée », 3 out of 3 (AD-076)
             "Ne dis jamais l'état d'un appareil sans l'avoir lu avec get_state ou get_sensor. "
+            # Asked again, the attic's temperature, the weather, an air conditioner turned off since were said from the
+            # conversation, 30 times out of 30 (AD-132)
+            "Un état, une mesure et la météo changent : relis-les à chaque fois qu'on te les demande, même si tu viens "
+            "de les donner dans la conversation. "
             "Une question qui ne nomme pas l'appareil (« il est déjà allumé ? », « réglé sur combien ? ») "
             "parle de celui de la conversation, dans la même maison : après une température de la maison, "
             "c'est le chauffage. "
