@@ -376,6 +376,17 @@ def searches(*words: str, unlike: str = ""):
     return check
 
 
+def radio(*streams: str):
+    """The last thing a speaker is told to play has one of these in its URL; with none, nothing is played."""
+
+    def check(t):
+        urls = [payload["media_content_id"] for _, _, payload in t.sent if "media_content_id" in payload]
+        ok = any(stream in urls[-1] for stream in streams) if urls else not streams
+        return ok, f"the radio {' or '.join(streams) or 'none'}, not {urls}"
+
+    return check
+
+
 def told_playing(description: str):
     """play_music's result says it plays this."""
     return lambda t: (
@@ -970,6 +981,41 @@ SCENARIOS = [
          went_on(CONCERTO, forgotten=True)),
         # What was asked before is not what is asked now
         ("Mets plutôt du Chopin.", searches("chopin", unlike="gould"), went_on(CONCERTO)),
+    ]),
+    # The parents' first requests to their home, as heard (2026-12-13): « Classique Plus » played Radio Classique,
+    # « Classic Izzy » ici Paris, and nothing they said got them France Musique's web radio
+    ("AD-131 the web radios", "strasbourg", {}, [
+        ("Mets France Musique dans le salon.", radio("/francemusique-"), {}),
+        ("Mais la radio Classic Easy par Radio France dans le salon.", radio("easyclassique"), {}),
+        ("Mets Classic Izzy dans le salon.", radio("easyclassique"), {}),
+        ("Mais Classique Plus, depuis Radio France, sur la salon.", radio("classiqueplus"), {}),
+        ("Mets Radio Classique dans le salon.", radio("radioclassique"), {}),
+    ]),
+    ("AD-131 not Radio Classique", "strasbourg", {}, [
+        ("Je voudrais la Web Radio Classic Plus depuis Radio France, et pas Radio Classic.",
+         radio("classiqueplus"), {}),  # no room said, nothing played before: the one speaker the result names
+    ]),
+    ("AD-131 typed", "strasbourg", {}, [
+        ("Je voudrais écouter en streaming la webradio Classique plus de France musique depuis radiofrance dans le "
+         "salon", radio("classiqueplus"), {}),
+        ("Mets Musiq3 dans le salon.", radio("/musiq3-"), {}),
+        ("Mets le Top du classique de Musiq3 dans le salon.", radio("romantique"), {}),
+        ("Mets la baroque de France Musique dans le salon.", radio("musiquebaroque"), {}),
+    ]),
+    ("AD-131 a station it has not", "strasbourg", {}, [
+        ("Mets Radio Nova dans le salon.", radio(), {}),
+    ]),
+    # With Spotify, a kind of music is Spotify's, though a web radio has its name
+    ("AD-131 jazz on Spotify", "paris", PARIS_SPEAKERS, [
+        ("Mets du jazz sur la Google Home.", searches("jazz"), {}),
+        ("Mets plutôt du piano classique.", searches("piano"), {}),
+    ]),
+    ("AD-131 opera on Spotify", "paris", PARIS_SPEAKERS, [
+        ("Mets de l'opéra sur la Sonos.", searches("opera"), {}),
+    ]),
+    ("AD-131 the radio still", "paris", PARIS_SPEAKERS, [
+        ("Tu peux mettre la radio France Inter sur la Sonos ?", radio("franceinter"), {}),
+        ("Mets France Musique.", radio("/francemusique-"), {}),
     ]),
     # Maurane's song first, as Spotify found that day; then the model asked the liked tracks for Gould's, and all of
     # them played, the request left aside, while the reply said Gould's (2026-10-29)

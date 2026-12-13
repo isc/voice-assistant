@@ -57,7 +57,6 @@ from ha_client import (
     asks_heating_on,
     asks_several_climates,
     asks_whole_house,
-    compact,
     climate_alone,
     cover_all_the_way,
     fold,
@@ -134,15 +133,16 @@ _RANG = "On vient de sonner à l'interphone de l'immeuble : « ouvre la porte »
 
 
 # French web radio streams. All MP3: the Voice PE does not decode AAC.
-# URLs checked 2026-10-10 (audio/mpeg, MP3 frame sync); NRJ group and RMC move theirs.
+# URLs checked 2026-10-10 (audio/mpeg, MP3 frame sync), the web radios' and Musiq3's 2026-12-13; NRJ group and
+# RMC move theirs.
 _STATIONS = [
     # (display name, stream URL, other names it answers to)
-    ("France Inter", "https://icecast.radiofrance.fr/franceinter-midfi.mp3", ()),
+    ("France Inter", "https://icecast.radiofrance.fr/franceinter-midfi.mp3", ("inter",)),
     ("France Info", "https://icecast.radiofrance.fr/franceinfo-midfi.mp3", ("info",)),
     ("France Culture", "https://icecast.radiofrance.fr/franceculture-midfi.mp3", ("culture",)),
     ("France Musique", "https://icecast.radiofrance.fr/francemusique-midfi.mp3", ("musique",)),
     # France Bleu became "ici" in 2025; fb1071 is ici Paris (ex-France Bleu Paris 107.1)
-    ("ici Paris", "https://icecast.radiofrance.fr/fb1071-midfi.mp3", ("ici", "France Bleu", "bleu")),
+    ("ici Paris", "https://icecast.radiofrance.fr/fb1071-midfi.mp3", ("ici", "France Bleu", "France Bleu Paris", "bleu")),
     ("FIP", "https://icecast.radiofrance.fr/fip-midfi.mp3", ()),
     ("Mouv'", "https://icecast.radiofrance.fr/mouv-midfi.mp3", ()),
     ("RTL", "https://streamer.radio.rtl.fr/rtl-1-48-192", ()),
@@ -156,12 +156,69 @@ _STATIONS = [
     ("TSF Jazz", "https://tsfjazz.ice.infomaniak.ch/tsfjazz-high.mp3", ("jazz",)),
     ("Radio Classique", "https://radioclassique.ice.infomaniak.ch/radioclassique-high.mp3", ("classique",)),
     ("RFI", "https://live02.rfi.fr/rfimonde-64.mp3", ()),
+    ("Musiq3", "https://radios.rtbf.be/musiq3-128.mp3", ("Musique 3", "Musique trois")),
 ]
 
 
-RADIO_STATIONS: Dict[str, tuple[str, str]] = {
-    compact(alias): (display, url) for display, url, aliases in _STATIONS for alias in (display, *aliases)
-}
+# The web radios of one station, by what is said of them: with their station's name before, or one that names
+# it as well; on its own when the words are no other station's (« baroque », not « jazz », TSF's)
+_WEB_RADIOS = [
+    (
+        "France Musique",
+        ("France Musique", "Radio France", "France"),
+        [
+            ("Classique Easy", "easyclassique", ("Classique Easy",)),
+            ("Classique Plus", "classiqueplus", ("Classique Plus",)),
+            ("Classique Love", "classiquelove", ("Classique Love",)),
+            ("Concerts", "concertsradiofrance", ("Concerts",)),
+            ("La Baroque", "baroque", ("La Baroque",)),
+            ("Opéra", "opera", ("Opéra",)),
+            ("La Jazz", "lajazz", ("La Jazz",)),
+            ("La Contemporaine", "lacontemporaine", ("La Contemporaine",)),
+            ("Piano Zen", "pianozen", ("Piano Zen",)),
+            ("Ocora", "ocoramonde", ("Ocora", "Ocora Musiques du monde", "Musiques du monde")),
+            ("Musiques de Films", "labo", ("Musiques de Films", "Films", "La B.O.")),
+        ],
+        "https://icecast.radiofrance.fr/francemusique{}-midfi.mp3",
+    ),
+    (
+        "Musiq3",
+        ("Musiq3", "Musique 3", "Musique trois", "RTBF"),
+        [
+            ("Baroque", "baroque", ("Baroque",)),
+            ("Jazz", "jazz", ("Jazz",)),
+            # « Musiq3 Romantique » until it was renamed: its stream kept the name
+            ("Top du Classique", "romantique", ("Top du Classique", "Romantique")),
+        ],
+        "https://radios.rtbf.be/wr-m3-{}-128.mp3",
+    ),
+]
+_STATIONS += [
+    (f"{owner} {name}", url.format(stream), (*(f"{prefix} {one}" for prefix in prefixes for one in said), *said))
+    for owner, prefixes, radios, url in _WEB_RADIOS
+    for name, stream, said in radios
+]
+
+# Words around a station's name that name none
+_NOT_A_STATION = {"radio", "webradio", "web", "station", "direct", "streaming", "fm", "sur", "depuis", "par", "en"}
+# As Parakeet and the model write French names said with English words: « Classic Izzy » (Strasbourg, 2026-12-13)
+_STATION_SPELLINGS = {"classic": "classique", "izzy": "easy", "izi": "easy", "isy": "easy"}
+
+
+def _station_words(name: str) -> tuple[str, ...]:
+    said = [word for word in re.findall(r"\w+", normalize(name)) if word not in _NOT_A_STATION]
+    return tuple(_STATION_SPELLINGS.get(word, word).rstrip("s") for word in said)
+
+
+# By their words in any order, « Classique Plus de France Musique », and in one word, « Europe1 », « N.R.J. ». The
+# first station to claim a name keeps it: « jazz » is TSF's
+_STATION_NAMES: Dict[frozenset, tuple[str, str]] = {}
+_STATIONS_IN_ONE_WORD: Dict[str, tuple[str, str]] = {}
+for _display, _url, _aliases in _STATIONS:
+    for _words in map(_station_words, (_display, *_aliases)):
+        _STATION_NAMES.setdefault(frozenset(_words), (_display, _url))
+        _STATIONS_IN_ONE_WORD.setdefault("".join(_words), (_display, _url))
+_STATION_URLS = {url for _, url, _ in _STATIONS}
 
 
 def _ollama_endpoint(path: str) -> Optional[str]:
@@ -172,19 +229,15 @@ def _ollama_endpoint(path: str) -> Optional[str]:
 
 
 def _resolve_station(name: str) -> Optional[tuple[str, str]]:
-    """Fuzzy-resolve a station name to (display_name, url). Returns None if unknown or ambiguous."""
-    key = compact(name or "")
-    if key in RADIO_STATIONS:
-        return RADIO_STATIONS[key]
-    # "radio RTL", "la radio France Inter": the word "radio" alone names no station
-    key = key.removeprefix("radio")
-    if not key:
+    """A station's (display_name, url) by its name, or by a part of it that is no other's (« inter »); None if
+    unknown or ambiguous. A name that says more than a station's is another's: « Classique Plus » played Radio
+    Classique, « Classic Izzy » ici Paris, whose « ici » it holds (Strasbourg, 2026-12-13)."""
+    said = _station_words(name or "")
+    if not said:
         return None
-    if key in RADIO_STATIONS:
-        return RADIO_STATIONS[key]
-    # Substring match both ways ("france inter sur FM" → franceinter), only when it points
-    # at a single station: "musique classique" matches two and must not pick one at random
-    matches = {info for station_key, info in RADIO_STATIONS.items() if station_key in key or key in station_key}
+    if found := _STATION_NAMES.get(frozenset(said)) or _STATIONS_IN_ONE_WORD.get("".join(said)):
+        return found
+    matches = {station for station_words, station in _STATION_NAMES.items() if station_words.issuperset(said)}
     return matches.pop() if len(matches) == 1 else None
 
 
@@ -873,11 +926,10 @@ class VoiceAssistantServer:
         A restart forgot it, so media commands without a room went to the voice device
         while the music went on, on the Sonos.
         """
-        radios = {url for _, url in RADIO_STATIONS.values()}
         if not site.ha_client:
             return
         stream = self._spotify_url(site) if site.household.spotify else None
-        if not (found := _speaker_left_on(site.ha_client.entities, radios | {stream} - {None})):
+        if not (found := _speaker_left_on(site.ha_client.entities, _STATION_URLS | {stream} - {None})):
             return
         speaker, url = found
         site.last_media_target = ("ha", speaker)
@@ -2048,9 +2100,11 @@ class VoiceAssistantServer:
         """The result when no speaker answers to `room`, naming this home's that answer, but those `but`: the Sonos
         heard « sous-douce », the model offered « une autre enceinte », naming none, and France Inter took three
         requests more (2026-10-21). Not those offline, which the model offered though said so (2026-11-07, AD-095)."""
-        if not room:
-            return "Aucune enceinte disponible"
-        if not (speakers := self._speakers_said(self._speakers_answering(*but))):
+        speakers = self._speakers_said(self._speakers_answering(*but))
+        if not room:  # no satellite, and nothing played here yet: the parents' phones (2026-12-13)
+            asking = f". Enceintes qui répondent : {', '.join(speakers)}. Demande sur laquelle." if speakers else ""
+            return f"Rien n'a été fait : aucune enceinte dite{asking}"
+        if not speakers:
             return f"Aucune enceinte trouvée pour {room}"
         return (
             f"Aucune enceinte trouvée pour {room}. Enceintes qui répondent : {', '.join(speakers)}. "

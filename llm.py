@@ -313,14 +313,18 @@ def get_tool_definitions(
                 "Stations disponibles: France Inter, France Info, France Culture, "
                 "France Musique, ici Paris (ex-France Bleu), FIP, Mouv', RTL, Europe 1, RMC, "
                 "NRJ, Skyrock, Nostalgie, Chérie FM, Rire et Chansons, "
-                "TSF Jazz, Radio Classique, RFI."
+                "TSF Jazz, Radio Classique, RFI, Musiq3. "
+                "Webradios de Radio France : France Musique Classique Easy, Classique Plus, Classique Love, La Baroque, "
+                "La Jazz, La Contemporaine, Piano Zen, Ocora, France Musique Opéra, France Musique Concerts, "
+                "France Musique Films ; "
+                "de Musiq3 (RTBF) : Musiq3 Baroque, Musiq3 Jazz, Musiq3 Top du Classique."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "station": {
                         "type": "string",
-                        "description": "Nom de la station (ex: france inter, fip, rtl, nrj)",
+                        "description": "Nom de la station, tel que dit (ex: france inter, fip, classic izzy)",
                     },
                     "room": {
                         "type": "string",

@@ -2964,8 +2964,48 @@ class TestResolveStation(unittest.TestCase):
     def test_unknown_or_ambiguous(self):
         from voice_server import _resolve_station
 
-        for name in ("", "la radio", "musique classique", "Radio Nova"):
+        for name in ("", "la radio", "musique classique", "Radio Nova", "France", "RTL 2", "FIP Reggae"):
             self.assertIsNone(_resolve_station(name), name)
+
+    def test_the_web_radios(self):
+        """Asked by Ivan's parents on 2026-12-13: « Classique Plus » played Radio Classique, « Classic Izzy » ici
+        Paris."""
+        from voice_server import _resolve_station
+
+        for name, station in {
+            "Classique Plus": "France Musique Classique Plus",
+            "Classic Plus": "France Musique Classique Plus",
+            "Classique Plus de France Musique": "France Musique Classique Plus",
+            "la webradio Classique Plus depuis Radio France": "France Musique Classique Plus",
+            "Classic Izzy": "France Musique Classique Easy",
+            "Classic Easy par Radio France": "France Musique Classique Easy",
+            "France Musique Baroque": "France Musique La Baroque",
+            "baroque": "France Musique La Baroque",
+            "la musique de films": "France Musique Musiques de Films",
+            "piano": "France Musique Piano Zen",
+            "France Musique Jazz": "France Musique La Jazz",
+            "musique 3": "Musiq3",
+            "Musiq'3": "Musiq3",
+            "Musiq3 Baroque": "Musiq3 Baroque",
+            "Top du Classique": "Musiq3 Top du Classique",
+            # What was there keeps its name
+            "jazz": "TSF Jazz",
+            "classique": "Radio Classique",
+            "Radio Classic": "Radio Classique",
+            "musique": "France Musique",
+            "france musique": "France Musique",
+            "inter": "France Inter",
+            "Europe1": "Europe 1",
+            "N.R.J.": "NRJ",
+            "la radio France Info": "France Info",
+        }.items():
+            self.assertEqual((_resolve_station(name) or [None])[0], station, name)
+
+    def test_each_station_by_its_own_name(self):
+        from voice_server import _STATIONS, _resolve_station
+
+        for display, url, _ in _STATIONS:
+            self.assertEqual(_resolve_station(display), (display, url))
 
 
 class TestSpeakerLeftOn(unittest.TestCase):
@@ -6924,7 +6964,7 @@ class TestWebApp(unittest.IsolatedAsyncioTestCase):
             "Google Home ne répond pas (hors ligne)",
             "Plafonnier, Volet ne répondent pas (hors ligne)",
             "Rien n'a été fait : la demande ne dit pas dans quelle pièce. Demande laquelle.",
-            "Aucune enceinte disponible",
+            "Rien n'a été fait : aucune enceinte dite",
             "Station Radio Truc inconnue",
             "Erreur: arguments illisibles",
         ):
