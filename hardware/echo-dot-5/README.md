@@ -37,7 +37,11 @@ unnecessary.
   recovery on it (chrisbraucker, echo-dot-assist issue 253, 2026-11-27). No satellite software on
   it yet: parity with the model without clock first, then the display, through Amazon's own display
   service, which has a clock face and raw pixel writes. TECHO5 Dot does not list it. Same SoC and
-  boot chain as `cannoli`: a port, not a new hole to find (**inferred**).
+  boot chain as `cannoli`: a port, not a new hole to find (**inferred**). On 2026-12-13 still no
+  satellite: his changes are published (chrisbraucker's firebreak, TWRP and `cheesecake-os-builder`,
+  « mostly nonfunctional so far »), a second owner wrote down how the kernel drives the display
+  (which byte lights which LED, for the three makes of driver) and is making a jig to flash without
+  soldering. All of it in issue 253.
 - **Amazon's update of 2026-11-25 does not close it** on the model without clock: Fire OS 6575.1, build 8888,
   ships the same boot loader and secure chain as build 8349, byte for byte, and an owner unlocked a unit on 8888
   by the 8349 route, start to end, no one-way step asked (echo-dot-assist issue 355, 2026-12-11, read
