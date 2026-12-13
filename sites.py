@@ -46,6 +46,11 @@ class Conversation:
     # came out of Parakeet as nothing: the one asked again sets it (AD-094)
     language: Optional[str] = HOME
 
+    def called(self, functions: set[str]) -> bool:
+        """Whether the history holds a call to one of these."""
+        calls = (call for message in self.history for call in message.get("tool_calls") or ())
+        return any(call["function"]["name"] in functions for call in calls)
+
     @property
     def last_exchange(self) -> str:
         """What was said in the last exchange kept: the request, its calls' results, the reply."""

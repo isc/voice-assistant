@@ -4156,6 +4156,16 @@ class TestLLMLoop(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(roles, ["user", "assistant", "tool", "assistant"])
         self.assertIn("tool_calls", self.server.conversation.history[1])
 
+    async def test_what_changes_is_read_again(self):
+        """Told only once a reading is in the history: a first request's prompt is left as it was (AD-132)."""
+        from voice_server import _READ_AGAIN
+
+        self.server.new_request()
+        for told in (False, True):
+            await self.ask()
+            prompt = "\n".join(m.get("content") or "" for m in self.completion.await_args_list[0].args[3])
+            self.assertEqual(_READ_AGAIN in prompt, told)
+
     async def test_each_device_its_own_conversation(self):
         """The kitchen's riddles are not the phone's context, nor one phone's another's (AD-061)."""
         for client in (None, "phone1", None):

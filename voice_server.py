@@ -119,6 +119,16 @@ def _in_app(text: str) -> ToolResult:
     return ToolResult(text, text.replace(_ONLY_NAMED, ""))
 
 
+# What these read changes: in a conversation that holds one's result, the model is told to read again. Asked again, the
+# attic's temperature, the weather, an air conditioner turned off since were said from the history, 30 times out of 30.
+# In the system prompt, it cost a request that reads nothing: « ouvre à la personne qui sonne » went to the other home (AD-132)
+_READINGS = {"get_state", "get_sensor", "get_weather"}
+_READ_AGAIN = (
+    "Un état, une mesure et la météo changent : relis-les à chaque fois qu'on te les demande, même si tu viens de les "
+    "donner dans la conversation."
+)
+
+
 # While a request is heard, the HA speakers playing are turned down to this share of their volume
 _DUCKED_SHARE = 0.2
 # A spoken request the LLM still answers after this long hears « Un petit instant. » (AD-079): 6 % of the
@@ -2807,6 +2817,8 @@ class VoiceAssistantServer:
         conversation = self.conversation
         self._continue(conversation)
         self._climate_before = names_the_climate(conversation.last_exchange)
+        if conversation.called(_READINGS):
+            context.append(_READ_AGAIN)
 
         # Build messages
         messages = self._prompt_head(conversation)
@@ -3023,10 +3035,6 @@ class VoiceAssistantServer:
             # hein » got « en mode confort » unread, or « quel appareil ? », 3 times out of 3; and « la porte
             # d'entrée de Charras est fermée ? » read Paris's lock, « verrouillée », 3 out of 3 (AD-076)
             "Ne dis jamais l'état d'un appareil sans l'avoir lu avec get_state ou get_sensor. "
-            # Asked again, the attic's temperature, the weather, an air conditioner turned off since were said from the
-            # conversation, 30 times out of 30 (AD-132)
-            "Un état, une mesure et la météo changent : relis-les à chaque fois qu'on te les demande, même si tu viens "
-            "de les donner dans la conversation. "
             "Une question qui ne nomme pas l'appareil (« il est déjà allumé ? », « réglé sur combien ? ») "
             "parle de celui de la conversation, dans la même maison : après une température de la maison, "
             "c'est le chauffage. "
