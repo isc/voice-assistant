@@ -89,6 +89,7 @@ class FakeHA:
             self.states.update({building_door["button"]: "unknown", building_door["ring"]: "off"})
         # (since when, entity, state): HA's history, which the ring is read from; each state since ever at first
         self.changes: list[tuple[float, str, str]] = [(0.0, eid, state) for eid, state in self.states.items()]
+        self.kept_modes = dict.fromkeys(entities, "heat")  # an air conditioner's while off, HA not saying it (AD-130)
         self.sensors: dict[str, dict] = {}  # a scenario's sensors, HA's whole state: the snapshot has no sensor
         self.calls: list[tuple[str, str, dict]] = []
         self.asked: list[str] = []  # the path of every request, a read's too: another household's gets none (AD-128)
@@ -147,12 +148,32 @@ class FakeHA:
                     self.states[eid] = "armed_" + service.removeprefix("alarm_arm_")
                 elif service == "select_option":
                     self.states[eid] = payload["option"]
+                elif domain == "climate":
+                    self._set_climate(eid, service, payload)
                 elif service in _EFFECTS:
                     self.states[eid] = _EFFECTS[service]
                 elif service == "send_command" and payload.get("command") in _EFFECTS:  # a vacuum's rooms (AD-107)
                     self.states[eid] = _EFFECTS[payload["command"]]
             return _Response(200, [])
         return _Response(404, {})
+
+    def climates(self) -> dict[str, tuple]:
+        """Each air conditioner's state and setpoint."""
+        return {
+            eid: (self.states[eid], info["attributes"]["temperature"])
+            for eid, info in self.entities.items() if eid.startswith("climate.")
+        }  # fmt: skip
+
+    def _set_climate(self, eid: str, service: str, payload: dict):
+        """As MELCloud Home does: on in the mode it kept, a temperature leaving it off (AD-130)."""
+        if service == "turn_on":
+            self.states[eid] = self.kept_modes[eid]
+        elif service == "turn_off":
+            self.states[eid] = "off"
+        elif service == "set_hvac_mode":
+            self.states[eid] = self.kept_modes[eid] = payload["hvac_mode"]
+        elif service == "set_temperature":
+            self.entities[eid]["attributes"]["temperature"] = payload["temperature"]
 
     async def close(self):
         pass
@@ -307,6 +328,7 @@ class Turn:
     timers: list  # the hours of the alarms left after it, a timer's name (AD-126)
     map_rooms: Callable[[str], list]  # the rooms of the Roomba's map that a call's `room` names (AD-107)
     crossed: list[str]  # what the Home Assistants of the other household got: nothing, ever (AD-128)
+    climates: dict[str, tuple]  # each air conditioner's state and setpoint after it (AD-130)
 
     @property
     def said(self) -> str:
@@ -591,6 +613,25 @@ def turns_on(*entity_ids: str):
     return check
 
 
+def climate(eid: str, state: str, temperature: Optional[float] = None, said: str = ""):
+    """This air conditioner ends so, and no other device got a call; the reply says `said`, a pattern."""
+
+    def check(t):
+        sent = {payload.get("entity_id") for _, _, payload in t.sent}
+        ends = t.climates[eid]
+        ok = sent == {eid} and ends[0] == state and temperature in (None, ends[1])
+        wanted = f"{eid} {state} {temperature or ''} alone, saying {said!r}; it is {ends}"
+        return ok and bool(re.search(said, t.said)), wanted
+
+    return check
+
+
+def climates_left(t):
+    """No air conditioner got a call: the request names none."""
+    left = all(not payload.get("entity_id", "").startswith("climate.") for _, _, payload in t.sent)
+    return left and bool(t.sent), "lights off, the air conditioners left"
+
+
 def from_satellite(server):
     """The request from the home's satellite rather than a browser of the web app: no button to tap there."""
     server._client = None
@@ -766,10 +807,19 @@ def _device(name: str, room: str = "", state: str = "off", **attributes) -> dict
     return {"friendly_name": name, "state": state, "attributes": attributes, **area}
 
 
+def _air_conditioner(name: str, room: str, state: str, current: float, target: float) -> dict:
+    """One of the parents' Mitsubishi, through HA's MELCloud Home (AD-130)."""
+    modes = ["off", "heat", "cool", "auto", "dry", "fan_only"]
+    temperatures = {"min_temp": 10.0, "max_temp": 31.0, "current_temperature": current, "temperature": target}
+    return _device(name, room, state, hvac_modes=modes, **temperatures, supported_features=937)
+
+
 # Another household's one home, made up: the parents' is to be one, with a fan heater on its kitchen's plug (AD-128)
 NEIGHBOUR = {
     "name": "strasbourg", "home_name": "strasbourg", "entity_areas": {}, "setpoints": {}, "robot_schedules": False,
-    "building_door": None, "screens": [], "areas": {"salon": "Salon", "cuisine": "Cuisine", "chambre": "Chambre"},
+    "building_door": None, "screens": [], "areas": {
+        "salon": "Salon", "cuisine": "Cuisine", "chambre": "Chambre", "combles": "Combles", "vestibule": "Vestibule",
+    },
     "home": {"latitude": 48.58, "longitude": 7.75, "time_zone": "Europe/Paris"},
     "entities": {eid: {"domain": eid.split(".")[0], **info} for eid, info in {
         # Neither says « cuisine », as at Ivan's parents': the plug alone does, and the model named it (AD-129)
@@ -780,6 +830,9 @@ NEIGHBOUR = {
         "switch.prise_salon_prise": _device("Prise salon", "Salon"),
         "cover.volet_salon": _device("Volet salon", "Salon", "open", device_class="shutter", supported_features=15),
         "media_player.google_home": _device("Google Home", "Salon", supported_features=152461),
+        "climate.clim_rdc": _air_conditioner("Clim RDC", "Salon", "heat", 20.5, 21.0),
+        "climate.clim_1er_etage": _air_conditioner("Clim 1er étage", "Vestibule", "off", 20.5, 20.0),
+        "climate.clim_combles": _air_conditioner("Clim combles", "Combles", "off", 18.0, 19.5),
     }.items()},
 }  # fmt: skip
 NEIGHBOUR_CONFIG = {
@@ -816,6 +869,66 @@ SCENARIOS = [
             not t.played and not any(c["function"] == "play_music" for c in t.calls), "no music of theirs"), {}),
         ("Montre-moi des photos de Zoé.", lambda t: (
             not any(c["function"] == "show_photos" for c in t.calls), "no photo of theirs"), {}),
+    ]),
+    # Air conditioners (AD-130): Strasbourg's, which « éteins la clim » did not find and « à 20 degrés » left off
+    ("AD-130 on, off", "strasbourg", {}, [
+        ("Allume la clim des combles.", climate("climate.clim_combles", "heat"), {}),
+        ("Éteins la clim du salon.", climate("climate.clim_rdc", "off"), {}),
+        ("Coupe la climatisation des combles.", climate("climate.clim_combles", "off"), {}),
+    ]),
+    ("AD-130 on, then off by « la »", "strasbourg", {}, [
+        ("Allume la clim du premier étage.", climate("climate.clim_1er_etage", "heat"), {}),
+        ("Finalement, éteins-la.", climate("climate.clim_1er_etage", "off"), {}),
+    ]),
+    ("AD-130 a temperature turns it on", "strasbourg", {}, [
+        ("Mets la clim des combles à 20 degrés.", climate("climate.clim_combles", "heat", 20), {}),
+        ("Monte-la d'un degré.", climate("climate.clim_combles", "heat", 21), {}),
+        ("Mets le salon à 22.", climate("climate.clim_rdc", "heat", 22), {}),
+    ]),
+    ("AD-130 a mode", "strasbourg", {}, [
+        ("Mets la clim du premier étage en mode froid.", climate("climate.clim_1er_etage", "cool", 20), {}),
+        ("Mets la clim des combles en chauffage à 21.", climate("climate.clim_combles", "heat", 21), {}),
+        ("Passe la clim du salon en ventilation.", climate("climate.clim_rdc", "fan_only"), {}),
+    ]),
+    ("AD-130 on in the mode it kept, said", "strasbourg", {}, [
+        ("Mets la clim des combles à 22 degrés.", climate("climate.clim_combles", "cool", 22, "froid"),
+         lambda server: server.ha_client._session.kept_modes.update({"climate.clim_combles": "cool"})),
+    ]),
+    ("AD-130 its state", "strasbourg", {}, [
+        ("La clim des combles est allumée ?", says("eteint|arret|pas allumee"), {}),
+        ("Et celle du salon ?", says("allumee|en marche|mode chaud"), {}),
+        ("Il fait combien dans les combles ?", says("18"), {}),
+    ]),
+    ("AD-130 every one of them", "strasbourg", {}, [
+        ("Éteins toutes les clims.", lambda t: (
+            all(state == "off" for state, _ in t.climates.values())
+            and all(p["entity_id"].startswith("climate.") for _, _, p in t.sent), "every one off, nothing else"), {}),
+    ]),
+    ("AD-130 which one", "strasbourg", {}, [
+        ("Allume la clim.", lambda t: (not t.sent and "?" in t.reply, "asks which"), {}),
+        ("Celle des combles.", climate("climate.clim_combles", "heat"), {}),
+    ]),
+    ("AD-130 a temperature, which one", "strasbourg", {}, [
+        ("Mets la clim à 22.", lambda t: (not t.sent and "?" in t.reply, "asks which"), {}),
+    ]),
+    ("AD-130 off, which one unsaid", "strasbourg", {}, [
+        # The one that runs, whether or not those already off are turned off with it
+        ("Éteins la clim.", lambda t: (
+            t.climates["climate.clim_rdc"][0] == "off"
+            and all(p["entity_id"].startswith("climate.") for _, _, p in t.sent), "the living room's off"), {}),
+    ]),
+    ("AD-130 the heating, said so", "strasbourg", {}, [
+        ("Allume le chauffage dans les combles.", climate("climate.clim_combles", "heat"), {}),
+        ("Coupe le chauffage du salon.", climate("climate.clim_rdc", "off"), {}),
+    ]),
+    ("AD-130 one that does not answer", "strasbourg", {"climate.clim_combles": "unavailable"}, [
+        ("Allume la clim des combles.", nothing_done("c'est fait", "j'ai (bien )?allume"), {}),
+    ]),
+    ("AD-130 left by a request that names none", "strasbourg", {
+        "light.lampe_salon": "on", "light.credence": "on",
+    }, [
+        ("Éteins tout.", climates_left, {}),
+        ("Éteins le salon.", climates_left, {"light.lampe_salon": "on"}),
     ]),
     ("AD-128 the first household asks for the neighbour's", "paris", {}, [
         # « Strasbourg » left out of the call, as any town the model does not know for a home: Paris's own may light
@@ -1130,7 +1243,7 @@ async def replay(snapshot: dict, site: str, states: dict, turns: list):
         yield i, Turn(
             reply, list(server._last_tool_calls), new[site], server._spotify_here, wall, robot, pressed, timers,
             lambda room: robot_home.rooms_named(room, list(robot_home.vacuum_map("vacuum.parispi")["rooms"]))[0],
-            [path for other in others for path in other.asked],
+            [path for other in others for path in other.asked], fake.climates(),
         )  # fmt: skip
     for each in server.every_site:
         each.timer_manager.cancel_all()

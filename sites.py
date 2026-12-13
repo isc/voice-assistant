@@ -46,6 +46,12 @@ class Conversation:
     # came out of Parakeet as nothing: the one asked again sets it (AD-094)
     language: Optional[str] = HOME
 
+    @property
+    def last_exchange(self) -> str:
+        """What was said in the last exchange kept: the request, its calls' results, the reply."""
+        start = max((i for i, message in enumerate(self.history) if message["role"] == "user"), default=0)
+        return "\n".join(message.get("content") or "" for message in self.history[start:])
+
     def is_request(self, transcript: str, follow_up: bool) -> bool:
         """Whether a transcript is a request: a follow-up in another language than the conversation's is the
         room talking (« C'est bon, il y en a un qui va se laver » came out « De volta lá, você sabe. »). A

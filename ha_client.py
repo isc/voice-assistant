@@ -150,6 +150,42 @@ def asks_heating_on(text: str) -> bool:
     return bool(_TURN_ON_WORDS.search(flat)) and not _HEATING_MODE_WORDS.search(flat)
 
 
+# « la clim », « climatisation », heard « Klim » too, and what one does to a room
+_CLIM = r"\b[ck]lim(?:s|ati\w+)?\b"
+_CLIMATE_WORDS = re.compile(rf"{_CLIM}|air conditionne|\bthermostat|\b(?:re)?chauff|\brafraichi")
+
+
+def about_the_climate(text: str) -> bool:
+    """Whether a text speaks of an air conditioner or a thermostat (AD-130)."""
+    return bool(_CLIMATE_WORDS.search(fold(text)))
+
+
+_SEVERAL_CLIMATES = re.compile(r"\b(?:les|et|clims|climatiseurs|climatisations|thermostats)\b|,")
+
+
+def asks_several_climates(text: str) -> bool:
+    """Whether a request may mean several air conditioners: « les clims », « celle du salon et … », partout (AD-130)."""
+    return asks_whole_house(text) or bool(_SEVERAL_CLIMATES.search(fold(text)))
+
+
+# « mets la clim à 22 », « allume la clim »: nothing after it says which, as « du salon », « d'en haut » would
+_CLIMATE_ALONE = re.compile(rf"{_CLIM}(?:\W*$|\W+(?:a|sur|en (?!haut|bas))\b)")
+# Something turned on or off by name, « éteins le salon »; not « éteins celle du salon », « éteins-la dans le salon »
+_TURNS_A_NAME = re.compile(
+    r"\b(?:r?allum|etein|coupe)\w*\b(?!\W+(?:celles?|l[ea]s? (?:dans|du|de|au|aux))\b|\W+l[ea]s?\W*$)"
+)
+
+
+def climate_alone(text: str) -> bool:
+    """Whether a request speaks of an air conditioner and not of which (AD-130)."""
+    return bool(_CLIMATE_ALONE.search(fold(text)))
+
+
+def turns_by_verb(text: str) -> bool:
+    """Whether a request says what it turns on or off, by more than « la » or « celle… » (AD-130)."""
+    return bool(_TURNS_A_NAME.search(fold(text)))
+
+
 # A request a ring at the building door may be about: « ouvre la porte », « ouvre », « tu peux ouvrir ? » (AD-111)
 _DOOR_WORDS = re.compile(r"\b(?:porte|ouvr)")
 
@@ -267,6 +303,19 @@ def _setpoint_words(mode: str, setpoint: Optional[dict]) -> str:
     other = next(p for p in temps if p != phase)
     return f", en {phase} en ce moment à {_degrees(temps[phase])} degrés ({_degrees(temps[other])} en {other})"
 
+
+# An air conditioner's modes as set_temperature names them: HA's, and how its state says it (AD-130)
+CLIMATE_MODES = {
+    "chaud": ("heat", "en mode chaud"),
+    "froid": ("cool", "en mode froid"),
+    "auto": ("auto", "en mode automatique"),
+    "chaud et froid": ("heat_cool", "en mode chaud et froid"),
+    "déshumidification": ("dry", "en mode déshumidification"),
+    "ventilation": ("fan_only", "en mode ventilation"),
+}
+_CLIMATE_STATES = {"off": "à l'arrêt", **{state: f"en marche, {words}" for state, words in CLIMATE_MODES.values()}}
+# The modes that heat or cool to a temperature: ventilation only blows
+_WITHOUT_SETPOINT = {"off", "fan_only"}
 
 # An alarm's modes as arm_alarm names them: its service, the state it ends in, the supported_features bit that
 # offers it (HA's AlarmControlPanelEntityFeature). Charras's Somfy has absence and nuit, its « partielle » (AD-083)
@@ -653,6 +702,27 @@ class HAClient:
             eid for eid in self.only_by_name
             if eid in self.entities and not words(self.entities[eid]["friendly_name"]) <= words(said)
         }  # fmt: skip
+        return self._without(kept_out)
+
+    @property
+    def climate_modes(self) -> list[str]:
+        """The modes this home's air conditioners and thermostats can be set to (AD-130); none without one."""
+        offered = {mode for info in self.climates.values() for mode in info["attributes"].get("hvac_modes", [])}
+        return [name for name, (mode, _) in CLIMATE_MODES.items() if mode in offered]
+
+    @property
+    def climates(self) -> dict[str, dict]:
+        return {eid: info for eid, info in self.entities.items() if info["domain"] == "climate"}
+
+    def without_climates(self, said: str) -> "HAClient":
+        """This home without its air conditioners but those whose whole name `said` holds: « éteins tout », « éteins le
+        salon », mean the lights, and in winter these are the heating (AD-130)."""
+        kept_out = {
+            eid for eid, info in self.climates.items() if not words(info["friendly_name"]) <= words(said)
+        }  # fmt: skip
+        return self._without(kept_out)
+
+    def _without(self, kept_out: set[str]) -> "HAClient":
         if not kept_out:
             return self
         home = copy.copy(self)
@@ -685,6 +755,8 @@ class HAClient:
                 domain_label = {"fenetre": "fenêtres", "moustiquaire": "moustiquaires"}.get(
                     cover_kind(info), domain_label
                 )
+            if info["domain"] == "climate" and "cool" in info["attributes"].get("hvac_modes", []):
+                domain_label = "clims"
             # And the screen apart from the speakers: Paris's Nest Hub is « Google Home », which the model said had
             # none (AD-114)
             if entity_id in self.screens:
@@ -730,6 +802,13 @@ class HAClient:
         "l'aspirateur": ("vacuum", None),
         "robot": ("vacuum", None),
         "roomba": ("vacuum", None),
+        "clim": ("climate", None),
+        "clims": ("climate", None),
+        "climatisation": ("climate", None),
+        "climatiseur": ("climate", None),
+        "climatiseurs": ("climate", None),
+        "thermostat": ("climate", None),
+        "thermostats": ("climate", None),
     }
 
     # Kinds that are the home's, not a room's: « le chauffage » is every circuit of it, HA puts them nowhere
@@ -746,7 +825,10 @@ class HAClient:
 
     def needs_room(self, name: str) -> bool:
         """Whether a name says a kind of device that only a room narrows (« les volets »), not the home's own."""
-        return self._GENERIC_NAMES.get(normalize(name), (None,))[0] not in (None, *self._HOME_WIDE)
+        kind = self._GENERIC_NAMES.get(normalize(name), (None,))[0]
+        if kind == "climate" and not self.climates:  # « la clim » where there is none: no room would find it
+            return False
+        return kind not in (None, *self._HOME_WIDE)
 
     def knows_room(self, room: Optional[str]) -> bool:
         """Whether a room is one HA has, a group of them, or the whole house."""
@@ -821,8 +903,8 @@ class HAClient:
             domains = [target_domain]
         elif sweep and domain_hints:
             # A sweep that names no kind (« éteins tout ») takes no switch: at Charras one cuts
-            # the Freebox Wi-Fi, others are speaker settings
-            domains = [d for d in domain_hints if d != "switch"]
+            # the Freebox Wi-Fi, others are speaker settings; nor an air conditioner, a home's heating (AD-130)
+            domains = [d for d in domain_hints if d not in ("switch", "climate")]
         else:
             domains = None
         if domains and room:
@@ -1091,6 +1173,58 @@ class HAClient:
         words = partial(self.vacuum_words, entity_id)
         return await self._reached(entity_id, wanted, VACUUM_CONFIRM_SECONDS, words, done)
 
+    async def climate(self, entity_id: str, on: bool = True, mode: str = "", temperature: Optional[float] = None) -> str:
+        """An air conditioner or a thermostat turned off, or on: in the mode said, else the one it kept while off, and
+        to the temperature said (AD-130). Awaited, as whoever leaves on « clim éteinte » must be told when it is not.
+
+        The mode goes by a call of its own: MELCloud Home's set_temperature drops the one given with it, and leaves an
+        air conditioner that is off so. The state it ends in is read once, HA having read it again after each order;
+        the mode it kept is then known, which HA says of none that is off."""
+        name = self.display_name(entity_id)
+        if not on:
+            return await self._send("climate", "turn_off", entity_id) or f"{name} à l'arrêt"
+        if not (state := await self.get_entity_state(entity_id)):
+            return f"Impossible de lire l'état de {name}"
+        attributes = state.get("attributes", {})
+        orders = []
+        if mode:
+            wanted = CLIMATE_MODES.get(mode, (None,))[0]
+            if wanted not in (offered := attributes.get("hvac_modes", [])):
+                modes = ", ".join(each for each, (hvac, _) in CLIMATE_MODES.items() if hvac in offered)
+                return f"Rien n'a été fait : {name} n'a pas de mode {mode} ({modes})"
+            orders.append(("set_hvac_mode", {"hvac_mode": wanted}))
+        elif state["state"] == "off":
+            orders.append(("turn_on", {}))
+        if temperature is not None:
+            low, high = attributes.get("min_temp"), attributes.get("max_temp")
+            if low is not None and high is not None and not low <= temperature <= high:
+                return f"Rien n'a été fait : {name} se règle entre {_degrees(low)} et {_degrees(high)} degrés"
+            orders.append(("set_temperature", {"temperature": temperature}))
+        for service, data in orders:
+            if error := await self._send("climate", service, entity_id, **data):
+                return error
+        if not orders:
+            return self.climate_words(entity_id, state, "déjà")
+        after = await self.get_entity_state(entity_id) or {}
+        known = after.get("state") in _CLIMATE_STATES and after["state"] != "off"
+        if mode or not known:  # HA not told yet: what was ordered
+            after = {**after, "state": CLIMATE_MODES[mode][0] if mode else "on"}
+        if temperature is not None:
+            after = {**after, "attributes": {**after.get("attributes", {}), "temperature": temperature}}
+        said = self.climate_words(entity_id, after)
+        if orders[0][0] == "turn_on" and known:
+            # In December, on in the mode summer left it in: « réglée à 22 degrés » told nobody that it cooled
+            return ToolResult(f"{said}. Dis aussi son mode", said)
+        return said
+
+    def climate_words(self, entity_id: str, state: dict, adverb: str = "") -> str:
+        """An air conditioner's state as said: « Clim combles en marche, en mode chaud, consigne à 20 degrés »."""
+        value, attributes = state["state"], state.get("attributes", {})
+        said = " ".join(filter(None, (self.display_name(entity_id), adverb, _CLIMATE_STATES.get(value, "en marche"))))
+        if value not in _WITHOUT_SETPOINT and (target := attributes.get("temperature")) is not None:
+            said += f", consigne à {_degrees(target)} degrés"
+        return said
+
     async def _alarm_reached(self, entity_id: str, wanted: set[str]) -> str:
         def words(state: dict, adverb: str = "") -> str:
             return self.alarm_words(entity_id, state["state"], adverb)
@@ -1337,10 +1471,6 @@ class HAClient:
             ("cover", "open_cover"): f"{display_name} en cours d'ouverture",
             ("cover", "close_cover"): f"{display_name} en cours de fermeture",
             ("cover", "set_cover_position"): f"{display_name} réglé à {kwargs.get('position', '?')}%",
-            (
-                "climate",
-                "set_temperature",
-            ): f"Température réglée à {kwargs.get('temperature', '?')} degrés",
             ("media_player", "turn_on"): f"{display_name} allumé",
             ("media_player", "turn_off"): f"{display_name} éteint",
             ("media_player", "play_media"): f"Lecture sur {display_name}",
@@ -1403,13 +1533,8 @@ class HAClient:
 
         if domain == "climate":
             temp = state_data.get("attributes", {}).get("current_temperature")
-            target = state_data.get("attributes", {}).get("temperature")
-            if temp:
-                msg = f"Il fait {temp} degrés"
-                if target:
-                    msg += f", consigne à {target} degrés"
-                return msg
-            return f"{friendly} est {state}"
+            measured = f". Il y fait {_degrees(temp)} degrés" if temp is not None else ""
+            return self.climate_words(entity_id, state_data) + measured
 
         if domain == "switch":
             return f"{friendly} est {'allumé' if state == 'on' else 'éteint'}"

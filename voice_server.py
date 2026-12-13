@@ -46,20 +46,25 @@ import onnx_gpu
 import vacuum_schedules
 from ha_client import (
     ALARM_MODES,
+    CLIMATE_MODES,
     HOME_DEVICES,
     VACUUM_ACTIONS,
     ToolResult,
     about_a_door,
+    about_the_climate,
     alarm_mode,
     asks_every_room,
     asks_heating_on,
+    asks_several_climates,
     asks_whole_house,
     compact,
+    climate_alone,
     cover_all_the_way,
     fold,
     is_whole_house,
     normalize,
     quieted,
+    turns_by_verb,
     words,
 )
 from images import find_image
@@ -281,7 +286,10 @@ def _device_in_effect(function_name: str, arguments: dict, state: dict) -> bool:
     if function_name == "turn_off":
         return value in ("off", "standby")
     if function_name == "set_temperature":
-        return _near(attributes.get("temperature"), arguments.get("temperature"), 0.1)
+        # An air conditioner off keeps its setpoint; a mode alone has none (AD-130)
+        wanted, mode = arguments.get("temperature"), CLIMATE_MODES.get(arguments.get("mode"), (value,))[0]
+        set_so = wanted is None or _near(attributes.get("temperature"), wanted, 0.1)
+        return value not in ("off", "unavailable", "unknown", None) and value == mode and set_so
     if function_name == "lock":
         return value in ("locked", "locking")
     if function_name == "arm_alarm":
@@ -411,6 +419,7 @@ class _Request:
     no_followup: bool = False  # a media command: no follow-up, history kept (AD-035)
     whole_house: bool = False  # the request says tout, tous, partout…: an action may sweep every room (AD-058)
     every_room: bool = False  # the request names the home itself: its lights named one by one are all (AD-102)
+    which_climate: bool = False  # the model sets several air conditioners, the request one, unsaid which (AD-130)
     heating_on: bool = False  # the request turns on and names no mode: the heating goes to Auto (AD-082)
     cover_all_the_way: Optional[str] = None  # open_cover or close_cover: the request says not how far (AD-099)
     client: Optional[str] = None  # the web app's browser that asks, whose conversation it is (AD-061)
@@ -545,6 +554,7 @@ class VoiceAssistantServer:
     _no_followup = _request_attribute("no_followup")
     _whole_house = _request_attribute("whole_house")
     _every_room = _request_attribute("every_room")
+    _which_climate = _request_attribute("which_climate")
     _heating_on = _request_attribute("heating_on")
     _cover_all_the_way = _request_attribute("cover_all_the_way")
     _client = _request_attribute("client")
@@ -1407,8 +1417,8 @@ class VoiceAssistantServer:
 
     # The device tools, each named after its HA service but set_heating, and the domains they act on
     _DEVICE_DOMAINS = {
-        "turn_on": ["light", "switch", "media_player"],
-        "turn_off": ["light", "switch", "media_player"],
+        "turn_on": ["light", "switch", "media_player", "climate"],
+        "turn_off": ["light", "switch", "media_player", "climate"],
         "open_cover": ["cover"],
         "close_cover": ["cover"],
         "set_cover_position": ["cover"],
@@ -1540,6 +1550,26 @@ class VoiceAssistantServer:
             dropped = {id(tool_call) for tool_call in rest}
             tool_calls = [tool_call for tool_call in tool_calls if id(tool_call) not in dropped]
         return tool_calls
+
+    _CLIMATE_ON_TOOLS = {"turn_on", "set_temperature"}
+
+    def _climate_unsaid(self, tool_calls: list[dict]) -> bool:
+        """Whether a round turns on or sets an air conditioner where the request says one, not which, of several:
+        « allume la clim » started all three, 10 of 10, « mets la clim à 22 » set the living room's (AD-130). Unless the
+        exchange before was about one. Turned off, every one is what it means."""
+        said = self._said or ""
+        if not self.ha_client or len(self.ha_client.climates) < 2 or asks_several_climates(said):
+            return False
+        reached = set()
+        with quieted():
+            for tool_call in tool_calls:
+                if (name := tool_call["function"]["name"]) in self._CLIMATE_ON_TOOLS:
+                    with contextlib.suppress(TypeError, ValueError, AttributeError):  # run_tool says what is wrong
+                        reached.update(self._devices_reached(name, json.loads(tool_call["function"]["arguments"])))
+        reached &= self.ha_client.climates.keys()
+        return len(reached) > 1 or (
+            bool(reached) and climate_alone(said) and not about_the_climate(self.conversation.last_exchange)
+        )
 
     # The radio and volume tools; and all those whose `room` picks the speaker, music_control's only to resume
     _MEDIA_TOOLS = {"play_radio", "stop_media", "set_volume", "change_volume"}
@@ -1740,9 +1770,10 @@ class VoiceAssistantServer:
         if function_name == "vacuum_schedule":
             return await self._vacuum_schedule(arguments, entity_ids)
 
+        if any(eid.startswith("climate.") for eid in entity_ids):
+            return ". ".join(await asyncio.gather(*(self._climate(function_name, eid, arguments) for eid in entity_ids)))
+
         extra = {}
-        if function_name == "set_temperature" and "temperature" in arguments:
-            extra["temperature"] = arguments["temperature"]
         if function_name == "turn_on" and "brightness" in arguments:
             extra["brightness"] = round(arguments["brightness"] * 255 / 100)
         if function_name == "set_cover_position" and "position" in arguments:
@@ -1818,6 +1849,9 @@ class VoiceAssistantServer:
             return _NO_SUCH_HOME
         if refused := self._unknown_speaker(function_name, arguments) or self._unasked_sweep(function_name, arguments):
             return refused
+        if self._which_climate and function_name in self._CLIMATE_ON_TOOLS:
+            if self.ha_client.climates.keys() & self._devices_reached(function_name, arguments):
+                return _WHICH_ROOM
         if function_name in _CONFIRMABLE and not self._client:  # a browser of the web app, where the button shows
             logger.warning(f"{function_name} refused, not from the web app: {arguments}")
             return _CONFIRMABLE[function_name].refusal
@@ -1837,9 +1871,22 @@ class VoiceAssistantServer:
         if not client:
             return []
         entity, room = self._entity_said(function_name, arguments), arguments.get("room")
+        said = f"{entity} {room or ''}" if self._said is None else self._said
         if function_name == "turn_on":
-            client = client.without_unnamed(f"{entity} {room or ''}" if self._said is None else self._said)
+            client = client.without_unnamed(said)
+        if function_name in ("turn_on", "turn_off") and not self._climate_asked(said):
+            client = client.without_climates(said)
         return client.resolve_all_entities(entity, room, self._DEVICE_DOMAINS[function_name])
+
+    def _climate_asked(self, said: str) -> bool:
+        """Whether a request turns an air conditioner on or off: it speaks of it, or the exchange before did
+        (« finalement, éteins-la », « celle des combles ») and it is no « éteins tout », « éteins le salon » (AD-130)."""
+        if about_the_climate(said):
+            return True
+        names_room = any(words(area) <= words(said) for area in self.ha_client.areas.values())
+        if asks_whole_house(said) or (names_room and turns_by_verb(said)):
+            return False
+        return about_the_climate(self.conversation.last_exchange)
 
     async def _open_building_door(self) -> str:
         """This home's building door released, at any time, from the satellite as from the web app, no tap to confirm:
@@ -1871,6 +1918,22 @@ class VoiceAssistantServer:
         if len(entity_ids) > 1 or not self.ha_client.robot_schedules:
             return "Rien n'a été fait : les programmations de cet aspirateur ne se changent que dans son application"
         return await vacuum_schedules.run(self.ha_client, entity_ids[0], arguments)
+
+    async def _climate(self, function_name: str, entity_id: str, arguments: dict) -> str:
+        """An air conditioner turned on or off, or set, awaited (AD-130); a light named with it too."""
+        if not entity_id.startswith("climate."):
+            return await self.ha_client.call_service(entity_id.split(".")[0], function_name, entity_id)
+        if function_name != "set_temperature":
+            return await self.ha_client.climate(entity_id, on=function_name == "turn_on")
+        temperature = arguments.get("temperature")
+        try:
+            temperature = None if temperature is None else float(temperature)
+        except (TypeError, ValueError):
+            return f"Rien n'a été fait : précise la température, pas {temperature}"
+        mode = str(arguments.get("mode") or "")
+        if temperature is None and not mode:
+            return "Précise la température ou le mode"
+        return await self.ha_client.climate(entity_id, mode=mode, temperature=temperature)
 
     async def _alarm(self, function_name: str, arguments: dict, entity_ids: list[str], call: dict) -> str:
         """The home's alarm armed in the mode asked, or proposed for disarming from the web app (AD-083)."""
@@ -2658,6 +2721,7 @@ class VoiceAssistantServer:
         self._said = text
         self._whole_house = asks_whole_house(text)
         self._every_room = asks_every_room(text)
+        self._which_climate = False
         self._heating_on = asks_heating_on(text)
         self._cover_all_the_way = cover_all_the_way(text)
 
@@ -2795,6 +2859,7 @@ class VoiceAssistantServer:
                 return tc_entry, result, key if remembered else None
 
             message["tool_calls"] = self._one_sweep(message["tool_calls"])  # the history too reads what ran
+            self._which_climate = self._which_climate or self._climate_unsaid(message["tool_calls"])
             outcomes = await asyncio.gather(*(run_tool(tc) for tc in message["tool_calls"]))
             # Known once the round is over: within it, the model asked for each call, and a twin call ran or got
             # the first's result as that one had finished or not (2026-12-11, AD-126)
@@ -2949,6 +3014,7 @@ class VoiceAssistantServer:
             homes=homes,
             locks=locks,
             heating=heating,
+            climate_modes=self.ha_client.climate_modes if self.ha_client else (),
             alarm=alarm,
             vacuum=bool(maps),
             vacuum_rooms=vacuum_rooms,

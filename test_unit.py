@@ -2414,10 +2414,6 @@ class TestBuildResponse(unittest.TestCase):
         r = self.client._build_response("cover", "close_cover", "Volet", {})
         self.assertIn("fermeture", r)
 
-    def test_temperature(self):
-        r = self.client._build_response("climate", "set_temperature", "Thermostat", {"temperature": 21})
-        self.assertIn("21", r)
-
     def test_unknown_service(self):
         r = self.client._build_response("fan", "turn_on", "Ventilo", {})
         self.assertEqual(r, "C'est fait")
@@ -6033,6 +6029,124 @@ class TestWebUIThroughFunnel(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Path=", cookie.OutputString())
 
 
+class TestAirConditioners(unittest.IsolatedAsyncioTestCase):
+    """Strasbourg's: on, off, a mode, a temperature (AD-130)."""
+
+    MODES = ["off", "heat", "cool", "auto", "dry", "fan_only"]
+
+    def setUp(self):
+        self.server = make_server({})
+        self.client = self.server.ha_client = make_client()
+        self.client.areas = {"salon": "Salon", "combles": "Combles"}
+        self.client.entities = {
+            eid: {"friendly_name": name, "domain": eid.split(".")[0], "state": "off", "area_id": room.lower(),
+                  "area_name": room, "attributes": attributes}
+            for eid, name, room, attributes in (
+                ("climate.rdc", "Clim RDC", "Salon", {"hvac_modes": self.MODES}),
+                ("climate.combles", "Clim combles", "Combles", {"hvac_modes": self.MODES}),
+                ("light.lampe", "Lampe", "Salon", {}),
+            )
+        }  # fmt: skip
+        self.state = {"state": "off", "attributes": {"hvac_modes": self.MODES, "min_temp": 10, "max_temp": 31,
+                                                     "temperature": 19.5, "current_temperature": 18}}  # fmt: skip
+        self.kept, self.sent = "heat", []
+        self.client.get_entity_state = AsyncMock(side_effect=lambda *args, **kwargs: json.loads(json.dumps(self.state)))
+        self.client._post_service = AsyncMock(side_effect=self.post)
+
+    async def post(self, domain, service, payload, answer=False):
+        self.sent.append((service, {key: value for key, value in payload.items() if key != "entity_id"}))
+        self.state["state"] = {"turn_on": self.kept, "turn_off": "off"}.get(
+            service, payload.get("hvac_mode", self.state["state"])
+        )
+        return 200, None
+
+    async def test_the_orders_and_what_is_said(self):
+        for start, kept, args, sent, said in (
+            ("off", "heat", {}, [("turn_on", {})], "Clim combles en marche, en mode chaud, consigne à 19,5 degrés"),
+            ("heat", "heat", {}, [], "Clim combles déjà en marche, en mode chaud, consigne à 19,5 degrés"),
+            # Its set_temperature alone leaves it off
+            ("off", "cool", {"temperature": 22.0}, [("turn_on", {}), ("set_temperature", {"temperature": 22.0})],
+             "Clim combles en marche, en mode froid, consigne à 22 degrés"),
+            ("off", "heat", {"mode": "froid", "temperature": 22.0},
+             [("set_hvac_mode", {"hvac_mode": "cool"}), ("set_temperature", {"temperature": 22.0})],
+             "Clim combles en marche, en mode froid, consigne à 22 degrés"),
+            ("heat", "heat", {"mode": "ventilation"}, [("set_hvac_mode", {"hvac_mode": "fan_only"})],
+             "Clim combles en marche, en mode ventilation"),
+            ("cool", "cool", {"on": False}, [("turn_off", {})], "Clim combles à l'arrêt"),
+            ("off", "heat", {"temperature": 5.0}, [], "Rien n'a été fait : Clim combles se règle entre 10 et 31 degrés"),
+        ):  # fmt: skip
+            self.state["state"], self.kept = start, kept
+            self.sent.clear()
+            result = await self.client.climate("climate.combles", **args)
+            self.assertEqual((self.sent, getattr(result, "shown", result)), (sent, said), args)
+
+    async def test_a_mode_it_has_not(self):
+        self.state["attributes"]["hvac_modes"] = ["off", "heat"]
+        result = await self.client.climate("climate.combles", mode="froid")
+        self.assertEqual(result, "Rien n'a été fait : Clim combles n'a pas de mode froid (chaud)")
+        self.assertEqual(self.sent, [])
+
+    async def test_the_kept_mode_is_asked_of_the_reply_only_when_known(self):
+        self.assertIn("Dis aussi son mode", await self.client.climate("climate.combles"))
+        self.state["state"], self.kept = "off", "off"  # HA not told yet
+        result = await self.client.climate("climate.combles")
+        self.assertEqual(result, "Clim combles en marche, consigne à 19,5 degrés")
+
+    async def test_an_order_home_assistant_refuses_is_said(self):
+        self.client._post_service = AsyncMock(return_value=(500, None))
+        for args in ({}, {"on": False}, {"temperature": 20.0}):
+            result = await self.client.climate("climate.combles", **args)
+            self.assertEqual(result, "Erreur lors du contrôle de Clim combles", args)
+
+    def test_its_state_says_whether_it_runs(self):
+        said = self.client.format_state_for_speech("climate.combles", self.state)
+        self.assertEqual(said, "Clim combles à l'arrêt. Il y fait 18 degrés")
+
+    def test_reached_when_the_request_or_the_exchange_before_speaks_of_it(self):
+        about = [{"role": "user", "content": "Allume la clim"}, {"role": "assistant", "content": "Laquelle ?"}]
+        for said, history, reached in (
+            ("Éteins la clim des combles", [], True), ("Coupe le chauffage des combles", [], True),
+            ("Éteins tout", [], False), ("Éteins tout", about, False), ("Éteins les combles", about, False),
+            ("Celle des combles", about, True), ("Finalement, éteins-la", about, True), ("Éteins-la", [], False),
+            (None, [], True),  # a shortcut's call, which names it
+        ):  # fmt: skip
+            self.server._said, self.server.conversation.history = said, history
+            found = self.server._devices_reached("turn_off", {"entity": "Clim combles", "room": "Combles"})
+            self.assertEqual(found, ["climate.combles"] if reached else [], (said, history))
+
+    def test_one_of_several_unsaid_is_asked(self):
+        def calls(*names, tool="turn_on"):
+            return [{"function": {"name": tool, "arguments": json.dumps({"entity": name})}} for name in names]
+
+        both = calls("Clim RDC", "Clim combles")
+        for said, round_calls, unsaid in (
+            ("Allume la clim", both, True), ("Allume les clims", both, False), ("Allume toute la clim", both, False),
+            ("Mets la clim à 22", calls("Clim RDC", tool="set_temperature"), True),
+            ("Mets la clim du bas à 22", calls("Clim RDC", tool="set_temperature"), False),
+            ("Éteins la clim", calls("Clim RDC", "Clim combles", tool="turn_off"), False),
+            ("Allume la lampe", calls("Lampe"), False),
+        ):  # fmt: skip
+            self.server._said = said
+            self.assertEqual(self.server._climate_unsaid(round_calls), unsaid, said)
+
+    def test_a_sweep_leaves_them(self):
+        found = self.client.resolve_all_entities("tout", "toute la maison", ["light", "climate"])
+        self.assertEqual(found, ["light.lampe"])
+        self.assertEqual(len(self.client.resolve_all_entities("clims", "partout", ["light", "climate"])), 2)
+
+    def test_the_tool_has_a_mode_where_there_are_some(self):
+        from llm import get_tool_definitions
+
+        def tool(modes):
+            tools = get_tool_definitions(self.client, climate_modes=modes)
+            return next(tool for tool in tools if tool["name"] == "set_temperature")["parameters"]
+
+        self.assertEqual(self.client.climate_modes, ["chaud", "froid", "auto", "déshumidification", "ventilation"])
+        self.assertEqual(tool(["chaud", "froid"])["properties"]["mode"]["enum"], ["chaud", "froid"])
+        self.assertEqual(tool(["chaud", "froid"])["required"], ["entity"])
+        self.assertNotIn("mode", tool(())["properties"])
+
+
 class TestIgnoredDevices(unittest.IsolatedAsyncioTestCase):
     """What a household's config.local.json leaves to HA's own pages (`ignored`, AD-129)."""
 
@@ -6920,6 +7034,9 @@ class TestWebApp(unittest.IsolatedAsyncioTestCase):
             ("turn_on", {}, "unavailable", {}, False),
             ("turn_off", {}, "standby", {}, True),  # a speaker
             ("set_temperature", {"temperature": "20"}, "heat", {"temperature": 20.0}, True),
+            ("set_temperature", {"temperature": 20}, "off", {"temperature": 20.0}, False),  # off, it keeps its setpoint
+            ("set_temperature", {"mode": "froid"}, "cool", {"temperature": 20.0}, True),
+            ("set_temperature", {"mode": "froid", "temperature": 20}, "heat", {"temperature": 20.0}, False),
             ("lock", {}, "unlocked", {}, False),
         ):
             state = {"state": value, "attributes": attributes}

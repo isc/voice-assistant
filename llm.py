@@ -79,6 +79,7 @@ def get_tool_definitions(
     homes=(),
     locks=False,
     heating=(),
+    climate_modes=(),
     alarm=(),
     vacuum=False,
     vacuum_rooms=(),
@@ -88,8 +89,8 @@ def get_tool_definitions(
 ) -> list:
     """Return LLM tool definitions. `homes`: the homes' names, which the door, heating, alarm and vacuum tools,
     get_state and get_sensor may name when there are several (AD-068, AD-071, AD-083, AD-106); `locks`: whether
-    some home has a lock; `heating`: the modes of the homes' heating, if some home's can be set (AD-071); `alarm`:
-    the modes the homes' alarms can be armed in, if some home has one (AD-083); `vacuum`: whether some home has a
+    some home has a lock; `heating`: the modes of the homes' heating, if some home's can be set (AD-071);
+    `climate_modes`: the modes of this home's air conditioners, if it has some (AD-130); `alarm`: the modes the homes' alarms can be armed in, if some home has one (AD-083); `vacuum`: whether some home has a
     robot vacuum (AD-106); `vacuum_rooms`: the rooms it knows, if it can clean some only (AD-107);
     `vacuum_schedules`: whether its weekly schedules can be changed from here (AD-108); `building_door`: whether
     some home has a building's street door to open (AD-111); `photos`: whether the family's photos are (AD-112)."""
@@ -556,6 +557,36 @@ def get_tool_definitions(
     elsewhere = home_param(", comme pour get_state")
     home = home_param(f" (« {at_home} »)")
 
+    # A home with air conditioners: their mode too, a temperature then no longer required, which « en mode froid » had
+    # the model make up (AD-130). Turned on and off by turn_on and turn_off, which the model calls unasked
+    climate_tool = {
+        "name": "set_temperature",
+        "description": "Régler la température d'un thermostat",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "entity": {"type": "string", "description": "Nom du thermostat"},
+                "room": room_param,
+                "temperature": {"type": "number", "description": "Température en degrés Celsius"},
+            },
+            "required": ["entity", "temperature"],
+        },
+    }
+    if climate_modes:
+        climate_tool["description"] = (
+            "Régler une clim : sa température, son mode, ou les deux (« mets la clim à 20 », « en mode froid »). "
+            "L'allume si elle est éteinte. Pour seulement l'allumer ou l'éteindre : turn_on, turn_off"
+        )
+        properties = climate_tool["parameters"]["properties"]
+        properties["entity"] = {"type": "string", "description": "Nom de la clim"}
+        properties["temperature"]["description"] += ", seulement si la demande en dit une"
+        properties["mode"] = {
+            "type": "string",
+            "enum": list(climate_modes),
+            "description": "Seulement si la demande en dit un",
+        }
+        climate_tool["parameters"]["required"] = ["entity"]
+
     # No lock, no tool. Unlocking only proposes: a tap in the web app confirms, and the satellite refuses (AD-068)
     lock_tools = []
     if locks:
@@ -836,22 +867,7 @@ def get_tool_definitions(
                 "required": ["entity", "position"],
             },
         },
-        {
-            "name": "set_temperature",
-            "description": "Régler la température d'un thermostat",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "entity": {"type": "string", "description": "Nom du thermostat"},
-                    "room": room_param,
-                    "temperature": {
-                        "type": "number",
-                        "description": "Température en degrés Celsius",
-                    },
-                },
-                "required": ["entity", "temperature"],
-            },
-        },
+        climate_tool,
         {
             "name": "get_state",
             "description": (
