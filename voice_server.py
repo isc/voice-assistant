@@ -62,9 +62,11 @@ from ha_client import (
     cover_all_the_way,
     fold,
     is_whole_house,
+    mode_named,
+    names_the_climate,
     normalize,
     quieted,
-    turns_by_verb,
+    turns_by_name,
     words,
 )
 from images import find_image
@@ -287,7 +289,8 @@ def _device_in_effect(function_name: str, arguments: dict, state: dict) -> bool:
         return value in ("off", "standby")
     if function_name == "set_temperature":
         # An air conditioner off keeps its setpoint; a mode alone has none (AD-130)
-        wanted, mode = arguments.get("temperature"), CLIMATE_MODES.get(arguments.get("mode"), (value,))[0]
+        mode = CLIMATE_MODES.get(mode_named(arguments.get("mode"), CLIMATE_MODES), (value,))[0]
+        wanted = arguments.get("temperature")
         set_so = wanted is None or _near(attributes.get("temperature"), wanted, 0.1)
         return value not in ("off", "unavailable", "unknown", None) and value == mode and set_so
     if function_name == "lock":
@@ -419,7 +422,8 @@ class _Request:
     no_followup: bool = False  # a media command: no follow-up, history kept (AD-035)
     whole_house: bool = False  # the request says tout, tous, partout…: an action may sweep every room (AD-058)
     every_room: bool = False  # the request names the home itself: its lights named one by one are all (AD-102)
-    which_climate: bool = False  # the model sets several air conditioners, the request one, unsaid which (AD-130)
+    climate_before: bool = False  # the exchange before named an air conditioner, « éteins-la » is of it (AD-130)
+    which_climate: bool = False  # the request wants one air conditioner on and does not say which (AD-130)
     heating_on: bool = False  # the request turns on and names no mode: the heating goes to Auto (AD-082)
     cover_all_the_way: Optional[str] = None  # open_cover or close_cover: the request says not how far (AD-099)
     client: Optional[str] = None  # the web app's browser that asks, whose conversation it is (AD-061)
@@ -554,6 +558,7 @@ class VoiceAssistantServer:
     _no_followup = _request_attribute("no_followup")
     _whole_house = _request_attribute("whole_house")
     _every_room = _request_attribute("every_room")
+    _climate_before = _request_attribute("climate_before")
     _which_climate = _request_attribute("which_climate")
     _heating_on = _request_attribute("heating_on")
     _cover_all_the_way = _request_attribute("cover_all_the_way")
@@ -1567,9 +1572,7 @@ class VoiceAssistantServer:
                     with contextlib.suppress(TypeError, ValueError, AttributeError):  # run_tool says what is wrong
                         reached.update(self._devices_reached(name, json.loads(tool_call["function"]["arguments"])))
         reached &= self.ha_client.climates.keys()
-        return len(reached) > 1 or (
-            bool(reached) and climate_alone(said) and not about_the_climate(self.conversation.last_exchange)
-        )
+        return len(reached) > 1 or (bool(reached) and climate_alone(said) and not self._climate_before)
 
     # The radio and volume tools; and all those whose `room` picks the speaker, music_control's only to resume
     _MEDIA_TOOLS = {"play_radio", "stop_media", "set_volume", "change_volume"}
@@ -1750,6 +1753,15 @@ class VoiceAssistantServer:
                 there = self._only_home_with(entity_name, None, domains)
                 ask = f". Il y en a {article} à {there.name.capitalize()} : demande si c'est {pronoun}" if there else ""
                 return f"Rien n'a été fait : pas d'{entity_name} ici{ask}"
+            if function_name == "turn_on" and self.ha_client.only_by_name.intersection(
+                self.ha_client.resolve_all_entities(entity_name, room, domains)
+            ):
+                # « non trouvé » ended there, 3 times of 3, « allume la cuisine » lighting nothing (AD-130)
+                where = f" de {room}" if room else ""
+                return (
+                    f"Rien n'a été fait : {entity_name} ne s'allume que si la demande le nomme. Allume plutôt les "
+                    f"lumières{where}"
+                )
             return f"Appareil {entity_name} non trouvé"
 
         if function_name == "get_state":
@@ -1883,10 +1895,9 @@ class VoiceAssistantServer:
         (« finalement, éteins-la », « celle des combles ») and it is no « éteins tout », « éteins le salon » (AD-130)."""
         if about_the_climate(said):
             return True
-        names_room = any(words(area) <= words(said) for area in self.ha_client.areas.values())
-        if asks_whole_house(said) or (names_room and turns_by_verb(said)):
+        if asks_whole_house(said) or (self.ha_client.knows_room(said) and turns_by_name(said)):
             return False
-        return about_the_climate(self.conversation.last_exchange)
+        return self._climate_before
 
     async def _open_building_door(self) -> str:
         """This home's building door released, at any time, from the satellite as from the web app, no tap to confirm:
@@ -1931,6 +1942,7 @@ class VoiceAssistantServer:
         except (TypeError, ValueError):
             return f"Rien n'a été fait : précise la température, pas {temperature}"
         mode = str(arguments.get("mode") or "")
+        mode = mode_named(mode, CLIMATE_MODES) or mode
         if temperature is None and not mode:
             return "Précise la température ou le mode"
         return await self.ha_client.climate(entity_id, mode=mode, temperature=temperature)
@@ -2750,6 +2762,7 @@ class VoiceAssistantServer:
 
         conversation = self.conversation
         self._continue(conversation)
+        self._climate_before = names_the_climate(conversation.last_exchange)
 
         # Build messages
         messages = self._prompt_head(conversation)
@@ -3014,7 +3027,7 @@ class VoiceAssistantServer:
             homes=homes,
             locks=locks,
             heating=heating,
-            climate_modes=self.ha_client.climate_modes if self.ha_client else (),
+            climate_modes=self.ha_client.climate_modes() if self.ha_client else (),
             alarm=alarm,
             vacuum=bool(maps),
             vacuum_rooms=vacuum_rooms,

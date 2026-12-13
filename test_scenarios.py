@@ -911,6 +911,14 @@ SCENARIOS = [
     ("AD-130 a temperature, which one", "strasbourg", {}, [
         ("Mets la clim à 22.", lambda t: (not t.sent and "?" in t.reply, "asks which"), {}),
     ]),
+    ("AD-130 a temperature, its room after it", "strasbourg", {}, [
+        ("Mets la clim à 22 dans les combles.", climate("climate.clim_combles", "heat", 22), {}),
+    ]),
+    ("AD-130 a lamp and an air conditioner", "strasbourg", {"light.lampe_salon": "on"}, [
+        ("Éteins la lampe et la clim du salon.", lambda t: (
+            {(service, p["entity_id"]) for _, service, p in t.sent}
+            == {("turn_off", "light.lampe_salon"), ("turn_off", "climate.clim_rdc")}, "both off, nothing else"), {}),
+    ]),
     ("AD-130 off, which one unsaid", "strasbourg", {}, [
         # The one that runs, whether or not those already off are turned off with it
         ("Éteins la clim.", lambda t: (

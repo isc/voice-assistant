@@ -6072,7 +6072,9 @@ class TestAirConditioners(unittest.IsolatedAsyncioTestCase):
              "Clim combles en marche, en mode froid, consigne à 22 degrés"),
             ("heat", "heat", {"mode": "ventilation"}, [("set_hvac_mode", {"hvac_mode": "fan_only"})],
              "Clim combles en marche, en mode ventilation"),
+            ("heat", "heat", {"mode": "chaud"}, [], "Clim combles déjà en marche, en mode chaud, consigne à 19,5 degrés"),
             ("cool", "cool", {"on": False}, [("turn_off", {})], "Clim combles à l'arrêt"),
+            ("off", "cool", {"on": False}, [], "Clim combles déjà à l'arrêt"),
             ("off", "heat", {"temperature": 5.0}, [], "Rien n'a été fait : Clim combles se règle entre 10 et 31 degrés"),
         ):  # fmt: skip
             self.state["state"], self.kept = start, kept
@@ -6081,7 +6083,7 @@ class TestAirConditioners(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((self.sent, getattr(result, "shown", result)), (sent, said), args)
 
     async def test_a_mode_it_has_not(self):
-        self.state["attributes"]["hvac_modes"] = ["off", "heat"]
+        self.client.entities["climate.combles"]["attributes"]["hvac_modes"] = ["off", "heat"]
         result = await self.client.climate("climate.combles", mode="froid")
         self.assertEqual(result, "Rien n'a été fait : Clim combles n'a pas de mode froid (chaud)")
         self.assertEqual(self.sent, [])
@@ -6094,7 +6096,8 @@ class TestAirConditioners(unittest.IsolatedAsyncioTestCase):
 
     async def test_an_order_home_assistant_refuses_is_said(self):
         self.client._post_service = AsyncMock(return_value=(500, None))
-        for args in ({}, {"on": False}, {"temperature": 20.0}):
+        for start, args in (("off", {}), ("heat", {"on": False}), ("heat", {"temperature": 20.0})):
+            self.state["state"] = start
             result = await self.client.climate("climate.combles", **args)
             self.assertEqual(result, "Erreur lors du contrôle de Clim combles", args)
 
@@ -6103,6 +6106,8 @@ class TestAirConditioners(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(said, "Clim combles à l'arrêt. Il y fait 18 degrés")
 
     def test_reached_when_the_request_or_the_exchange_before_speaks_of_it(self):
+        from ha_client import names_the_climate
+
         about = [{"role": "user", "content": "Allume la clim"}, {"role": "assistant", "content": "Laquelle ?"}]
         for said, history, reached in (
             ("Éteins la clim des combles", [], True), ("Coupe le chauffage des combles", [], True),
@@ -6111,6 +6116,7 @@ class TestAirConditioners(unittest.IsolatedAsyncioTestCase):
             (None, [], True),  # a shortcut's call, which names it
         ):  # fmt: skip
             self.server._said, self.server.conversation.history = said, history
+            self.server._climate_before = names_the_climate(self.server.conversation.last_exchange)
             found = self.server._devices_reached("turn_off", {"entity": "Clim combles", "room": "Combles"})
             self.assertEqual(found, ["climate.combles"] if reached else [], (said, history))
 
@@ -6122,7 +6128,10 @@ class TestAirConditioners(unittest.IsolatedAsyncioTestCase):
         for said, round_calls, unsaid in (
             ("Allume la clim", both, True), ("Allume les clims", both, False), ("Allume toute la clim", both, False),
             ("Mets la clim à 22", calls("Clim RDC", tool="set_temperature"), True),
+            ("Mets la clim à 22 degrés en mode froid, s'il te plaît", calls("Clim RDC", tool="set_temperature"), True),
             ("Mets la clim du bas à 22", calls("Clim RDC", tool="set_temperature"), False),
+            ("Mets la clim à 22 dans le salon", calls("Clim RDC", tool="set_temperature"), False),
+            ("En haut, mets la clim à 22", calls("Clim combles", tool="set_temperature"), False),
             ("Éteins la clim", calls("Clim RDC", "Clim combles", tool="turn_off"), False),
             ("Allume la lampe", calls("Lampe"), False),
         ):  # fmt: skip
@@ -6141,7 +6150,7 @@ class TestAirConditioners(unittest.IsolatedAsyncioTestCase):
             tools = get_tool_definitions(self.client, climate_modes=modes)
             return next(tool for tool in tools if tool["name"] == "set_temperature")["parameters"]
 
-        self.assertEqual(self.client.climate_modes, ["chaud", "froid", "auto", "déshumidification", "ventilation"])
+        self.assertEqual(self.client.climate_modes(), ["chaud", "froid", "auto", "déshumidification", "ventilation"])
         self.assertEqual(tool(["chaud", "froid"])["properties"]["mode"]["enum"], ["chaud", "froid"])
         self.assertEqual(tool(["chaud", "froid"])["required"], ["entity"])
         self.assertNotIn("mode", tool(())["properties"])
