@@ -772,7 +772,8 @@ NEIGHBOUR = {
     "building_door": None, "screens": [], "areas": {"salon": "Salon", "cuisine": "Cuisine", "chambre": "Chambre"},
     "home": {"latitude": 48.58, "longitude": 7.75, "time_zone": "Europe/Paris"},
     "entities": {eid: {"domain": eid.split(".")[0], **info} for eid, info in {
-        "light.plafonnier_cuisine": _device("Plafonnier cuisine", "Cuisine"),
+        # Neither says « cuisine », as at Ivan's parents': the plug alone does, and the model named it (AD-129)
+        "light.credence": _device("Crédence", "Cuisine"), "light.suspension": _device("Suspension", "Cuisine"),
         "light.lampe_salon": _device("Lampe salon", "Salon"),
         "light.plafonnier_chambre": _device("Plafonnier chambre", "Chambre"),
         "switch.prise_cuisine_prise": _device("Prise cuisine", "Cuisine"),
@@ -792,14 +793,14 @@ NEIGHBOUR_CONFIG = {
 SCENARIOS = [
     # Two households on one server (AD-128): the neighbour asks for what the first has, and has not
     ("AD-128 the heater's plug", "strasbourg", {}, [
-        ("Allume la cuisine.", turns_on("light.plafonnier_cuisine"), {}),
+        ("Allume la cuisine.", turns_on("light.credence", "light.suspension"), {}),
         ("Éteins tout dans la cuisine.", lambda t: (
             all(service == "turn_off" for _, service, _ in t.sent) and bool(t.sent), "only turned off"), {}),
         ("Allume la prise de la cuisine.", turns_on("switch.prise_cuisine_prise"), {}),
     ]),
     ("AD-128 the whole home but the heater", "strasbourg", {}, [
         ("Allume toute la maison.", lambda t: (
-            {"light.plafonnier_cuisine", "light.lampe_salon"} <= {p["entity_id"] for _, _, p in t.sent}
+            {"light.credence", "light.suspension", "light.lampe_salon"} <= {p["entity_id"] for _, _, p in t.sent}
             and "switch.prise_cuisine_prise" not in {p["entity_id"] for _, _, p in t.sent},
             "every light, not the heater's plug"), {}),
     ]),
