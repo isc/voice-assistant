@@ -23,6 +23,9 @@
   "_only_by_name": "Entities turned on only by a request that says their whole name (AD-128): a plug that feeds a heater, which « allume la cuisine » must leave off.",
   "only_by_name": ["switch.prise_cuisine"],
 
+  "_ignored": "Entities the server leaves to HA's own pages, * allowed (AD-129): settings an integration makes switches, speakers that play none of our streams.",
+  "ignored": ["switch.*_ne_pas_deranger"],
+
   "_household": "In another household's households/<name>/config.local.json only (AD-128): days its voice requests are kept, 0 for none, and whether the nightly review reads its requests.",
   "recordings_days": 0,
   "nightly_review": false,

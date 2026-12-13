@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import copy
 import difflib
+import fnmatch
 import json
 import logging
 import re
@@ -504,6 +505,9 @@ class HAClient:
         if (fetched_hidden := await self._fetch_hidden()) is not None:
             self.hidden = fetched_hidden
         hidden = self.hidden
+        # config.local.json's `ignored`: what HA keeps for its own pages, an appliance's settings, speakers that play
+        # none of our streams (AD-129)
+        ignored = self.config.get("ignored", [])
         known = set(self.entities)
 
         self.entities.clear()
@@ -533,7 +537,7 @@ class HAClient:
                 continue
             # An unavailable one stays known: a sleeping battery speaker (the Paris Sonos Roam), left
             # out, let « la radio sur Sonos » go to the one speaker of the room the LLM made up
-            if entity_id in hidden:
+            if entity_id in hidden or any(fnmatch.fnmatch(entity_id, pattern) for pattern in ignored):
                 continue
 
             area_id = entity_to_area.get(entity_id)

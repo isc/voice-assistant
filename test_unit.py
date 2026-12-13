@@ -6033,6 +6033,35 @@ class TestWebUIThroughFunnel(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Path=", cookie.OutputString())
 
 
+class TestIgnoredDevices(unittest.IsolatedAsyncioTestCase):
+    """What a household's config.local.json leaves to HA's own pages (`ignored`, AD-129)."""
+
+    async def test_left_out_for_that_household_alone(self):
+        states = [
+            {"entity_id": eid, "state": "off", "attributes": {"friendly_name": name}}
+            for eid, name in (
+                ("switch.echo_cuisine_ne_pas_deranger", "Echo cuisine Ne pas déranger"),
+                ("media_player.cuisine_echo_dot", "Echo Dot cuisine"),
+                ("media_player.jbl_500", "JBL 500"), ("switch.chargeur_prise", "Chargeur Prise"),
+            )
+        ]  # fmt: skip
+        everything = {state["entity_id"] for state in states}
+        for config, left_out in (
+            ({"ignored": ["switch.*_ne_pas_deranger", "media_player.cuisine_echo_dot"]},
+             {"switch.echo_cuisine_ne_pas_deranger", "media_player.cuisine_echo_dot"}),
+            ({}, set()),
+        ):  # fmt: skip
+            client = make_client()
+            client.config, client._session = config, MagicMock()
+            response = MagicMock(status=200, json=AsyncMock(return_value=states))
+            client._session.get.return_value.__aenter__.return_value = response
+            client._fetch_areas, client._fetch_entity_areas = AsyncMock(), AsyncMock(return_value={})
+            client._fetch_hidden, client._fetch_screens = AsyncMock(return_value=set()), AsyncMock(return_value=[])
+            client._loaded = AsyncMock(return_value=False)
+            await client.refresh_entities()
+            self.assertEqual(set(client.entities), everything - left_out)
+
+
 class TestHouseholds(unittest.TestCase):
     """Who owns which home, read from the environment at start (AD-128)."""
 

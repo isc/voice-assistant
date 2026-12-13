@@ -177,7 +177,7 @@ link, history, timers and names; no music, photos or calendar, which are the fir
    ```
 
    In it, `config.local.json` (see `config.local.example.json`): its `family`, its `room_groups`, the devices never turned
-   on by a request for a room (`"only_by_name": ["switch.prise_cuisine_prise"]`). Its voice requests are not recorded, nor
+   on by a request for a room (`"only_by_name": ["switch.prise_cuisine_prise"]`), those left to HA's own pages (`ignored`, AD-129). Its voice requests are not recorded, nor
    read by the nightly review, unless it agrees and the file says `"recordings_days": 90` and `"nightly_review": true`.
    A calendar of its own: its `token.json` and `client_secret.json` there.
 2. In `/etc/voice-assistant.env`, backed up first; `SITES` and the rest stay as they are:
