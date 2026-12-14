@@ -68,6 +68,7 @@ from review.nightly import UNSTABLE, compare, failure, new_turns, scores_of
 import sites
 from sites import load_households, site_at_address
 from vad import FRAME_BYTES, SpeechEnd, level, quiet_speech
+import voiceprint
 from web_ui import (
     KEY_COOKIE, access_control, cross_site_guard, from_this_machine, is_trusted_client, setup_routes
 )
@@ -182,6 +183,7 @@ def make_server(env=None):
     server._offers = {}
     server._satellite_up = defaultdict(asyncio.Event)
     server.warm_llm = MagicMock()  # no LLM to warm; deleted for the real one
+    server.voiceprints = MagicMock(embed=MagicMock(return_value=None))  # no model: no voice is told (AD-134)
     return server
 
 
@@ -5541,6 +5543,153 @@ class TestFollowUpLanguage(unittest.IsolatedAsyncioTestCase):
         await server.stop_recording(api, "VAD silence")
         thinking = sent[VoiceAssistantEventType.VOICE_ASSISTANT_STT_VAD_END]
         self.assertGreaterEqual(sent[VoiceAssistantEventType.VOICE_ASSISTANT_RUN_END] - thinking, 0.1)
+
+
+class TestOtherVoice(unittest.IsolatedAsyncioTestCase):
+    """A satellite's follow-up in another voice than its conversation's request may be the room talking: the model
+    is told, and what it finds was not for it gets no reply (AD-134). Paris, 2026-12-14: a remark to someone else,
+    written « On est marries à 15h15. », became a wedding in the calendar."""
+
+    IVAN, EMILIE = np.array([1.0, 0.0]), np.array([0.2, 0.98])
+    END = {"id": "c1", "function": {"name": "end_conversation", "arguments": "{}"}}
+
+    def test_fbank_is_kaldis_shape_its_mean_taken_off(self):
+        noise = np.random.default_rng(0).standard_normal(voiceprint.RATE).astype(np.float32)
+        features = voiceprint.fbank(noise)
+        self.assertEqual(features.shape, (98, 80))  # 1 s: 25 ms frames every 10 ms, whole ones only
+        self.assertLess(abs(features.mean(axis=0)).max(), 1e-4)
+
+    def test_a_tone_falls_in_the_mel_bin_nearest(self):
+        """1 kHz, the FFT's bin 32 (1000 × 512 / 16000), is mel 1000: the 28th triangle of 80 between 20 Hz and 8 kHz,
+        centred on mel 1002."""
+        self.assertEqual(int(np.argmax(voiceprint._FILTERS[32])), 27)
+
+    def test_no_voice_without_the_model_or_under_half_a_second(self):
+        voiceprints = voiceprint.Voiceprints()
+        self.assertIsNone(voiceprints.embed(bytes(64000)))
+        voiceprints.session = MagicMock()
+        self.assertIsNone(voiceprints.embed(bytes(8000)))
+        voiceprints.session.run.assert_not_called()
+
+    def test_the_request_after_a_wake_word_gives_the_conversation_its_voice(self):
+        conversation = sites.Conversation()
+        self.assertIsNone(conversation.heard(self.IVAN, follow_up=False))
+        self.assertEqual(conversation.heard(self.IVAN, follow_up=True), 1.0)
+        self.assertEqual(conversation.heard(self.EMILIE, follow_up=True), 0.2)
+        self.assertIs(conversation.voiceprint, self.IVAN)  # a follow-up's is not the conversation's
+        conversation.heard(self.EMILIE, follow_up=False)
+        self.assertIs(conversation.voiceprint, self.EMILIE)
+
+    def test_a_voice_unknown_is_like_none(self):
+        """A request too short to tell, or asked again (AD-094): the first follow-up heard is the conversation's voice,
+        as it is its language. A follow-up too short leaves it."""
+        conversation = sites.Conversation()
+        self.assertIsNone(conversation.heard(None, follow_up=False))
+        self.assertIsNone(conversation.heard(self.EMILIE, follow_up=True))
+        self.assertIs(conversation.voiceprint, self.EMILIE)
+        self.assertIsNone(conversation.heard(None, follow_up=True))
+        self.assertIs(conversation.voiceprint, self.EMILIE)
+
+    async def test_the_model_failing_leaves_the_voice_unknown(self):
+        server = make_server()
+        server.new_request()
+        server.conversation.voiceprint = self.IVAN
+        server.voiceprints.embed = MagicMock(side_effect=RuntimeError("onnx"))
+        with self.assertLogs(level="ERROR"):
+            self.assertIsNone(await server._hear_voice(b"", follow_up=True))
+        self.assertIs(server.conversation.voiceprint, self.IVAN)
+
+    async def ask(self, server, reply: dict):
+        """The model's reply to « On est marries à 15h15. », and the prompt it read."""
+        server.calendar_client = server.spotify = None
+        server._keep_llm_loaded = lambda: None
+        server.execute_function = AsyncMock(return_value="Conversation terminée")
+        with patch("llm.chat_completion", AsyncMock(return_value=reply)) as completion:
+            said = await server.process_with_llm(None, "On est marries à 15h15.")
+        return said, "\n".join(m.get("content") or "" for m in completion.await_args_list[0].args[3])
+
+    async def test_the_model_is_told_of_another_voice_and_may_say_nothing(self):
+        from voice_server import _ANOTHER_VOICE, OTHER_VOICE
+
+        server = make_server()
+        server.new_request()
+        before = [{"role": "user", "content": "On arrive à quelle heure ?"}, {"role": "assistant", "content": "À 10h55."}]
+        server.conversation.history, server.conversation.last_time = list(before), time.time()
+        server._other_voice = True
+        reply, prompt = await self.ask(server, {"role": "assistant", "content": "", "tool_calls": [self.END]})
+        self.assertEqual(reply, OTHER_VOICE)
+        self.assertIn(_ANOTHER_VOICE, prompt)
+        server.execute_function.assert_not_awaited()  # the conversation is not over for whoever asked
+        self.assertEqual(server.conversation.history, before)
+
+    async def test_another_voices_event_nobody_asked_for_is_the_rooms_talk(self):
+        """The model, told, still made « Mariage » of the remark when the calendar had held nothing that day."""
+        from voice_server import OTHER_VOICE
+
+        wedding = {"id": "c1", "function": {"name": "create_event", "arguments": '{"title": "Mariage"}'}}
+        for asked, expected in ((False, OTHER_VOICE), (True, "C'est noté.")):
+            with self.subTest(asked=asked):
+                server = make_server()
+                server.new_request()
+                server._other_voice = True
+                replies = [{"role": "assistant", "content": "", "tool_calls": [wedding]},
+                           {"role": "assistant", "content": "C'est noté."}]  # fmt: skip
+                server.calendar_client = server.spotify = None
+                server._keep_llm_loaded = lambda: None
+                server.execute_function = AsyncMock(return_value="created")
+                with patch("voice_server.asks_event", return_value=asked):
+                    with patch("llm.chat_completion", AsyncMock(side_effect=replies)):
+                        self.assertEqual(await server.process_with_llm(None, "On est marries à 15h15."), expected)
+
+    async def test_the_same_voice_is_told_nothing_and_its_goodbye_is_one(self):
+        from voice_server import _ANOTHER_VOICE
+
+        server = make_server()
+        server.new_request()
+        goodbye = {"role": "assistant", "content": "Bonne nuit !", "tool_calls": [self.END]}
+        reply, prompt = await self.ask(server, goodbye)
+        self.assertEqual(reply, "Bonne nuit !")
+        self.assertNotIn(_ANOTHER_VOICE, prompt)
+
+    async def test_another_voice_asking_is_answered(self):
+        """« Cherche une chambre bleue, toute bleue. », a child after a parent's request (2026-12-12)."""
+        server = make_server()
+        server.new_request()
+        server._other_voice = True
+        reply, _ = await self.ask(server, {"role": "assistant", "content": "Sur quel écran ?"})
+        self.assertEqual(reply, "Sur quel écran ?")
+        self.assertEqual(server.conversation.history[-1]["content"], "Sur quel écran ?")
+
+    async def test_the_satellite_says_nothing_and_goes_idle(self):
+        from voice_server import OTHER_VOICE
+
+        server = satellite_server(self, "De toute façon sur le volet beaucoup, je sais pas.", follow_up=True)
+        server.conversation.voiceprint = self.IVAN
+        server.voiceprints.embed = MagicMock(return_value=self.EMILIE)
+        server.process_with_llm = AsyncMock(side_effect=lambda *_: OTHER_VOICE if server._other_voice else "Pardon ?")
+        sent = {}
+        api = MagicMock()
+        api.send_voice_assistant_event.side_effect = lambda event, _: sent.setdefault(event, time.monotonic())
+        await server.process_voice_pipeline(api, bytes(4096))
+        server.text_to_speech.assert_not_awaited()
+        thinking = sent[VoiceAssistantEventType.VOICE_ASSISTANT_STT_VAD_END]
+        self.assertGreaterEqual(sent[VoiceAssistantEventType.VOICE_ASSISTANT_RUN_END] - thinking, 0.1)  # AD-036
+        self.assertNotIn(VoiceAssistantEventType.VOICE_ASSISTANT_ERROR, sent)
+        self.assertEqual(server.exchange_log.entries[-1]["response"], "[Autre voix]")
+        described = json.loads(next(server.recordings.directory.glob("*/*.json")).read_text())
+        self.assertEqual(described["voice"], 0.2)
+
+    async def test_the_same_voice_and_a_wake_word_are_told_nothing(self):
+        for follow_up in (True, False):
+            with self.subTest(follow_up=follow_up):
+                server = satellite_server(self, "On arrive à quelle heure ?", follow_up=follow_up)
+                server.conversation.voiceprint = self.EMILIE if follow_up else None
+                server.voiceprints.embed = MagicMock(return_value=self.EMILIE)
+                server.process_with_llm = AsyncMock(return_value="À 15h15.")
+                server.text_to_speech = AsyncMock(return_value={"heard": 0.3, "play": 2.0})
+                await server.process_voice_pipeline(MagicMock(), bytes(4096))
+                self.assertIs(server.conversation.voiceprint, self.EMILIE)
+                self.assertFalse(server._other_voice)
 
 
 class TestAskedAgain(unittest.IsolatedAsyncioTestCase):

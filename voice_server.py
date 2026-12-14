@@ -44,6 +44,7 @@ from aiohttp import web
 
 import onnx_gpu
 import vacuum_schedules
+import voiceprint
 from ha_client import (
     ALARM_MODES,
     CLIMATE_MODES,
@@ -167,6 +168,14 @@ _ASK_AGAIN = "Je n'ai pas compris, tu peux répéter ?"
 # In the context message while someone has just rung at the building door: plain « ouvre la porte » is that door, not
 # the flat's (AD-111). There, not in the system prompt, which stays the same for Ollama's cache
 _RANG = "On vient de sonner à l'interphone de l'immeuble : « ouvre la porte » seul, c'est open_building_door."
+# Before a satellite's follow-up in another voice than its conversation's request (AD-134)
+_ANOTHER_VOICE = (
+    "ATTENTION : la phrase qui suit a été dite par une AUTRE personne que celle qui te parlait, sans doute à quelqu'un "
+    "d'autre dans la pièce. Ne réponds et n'agis que si c'est clairement une demande pour toi (un ordre, une question) "
+    "ou la réponse à ta dernière question. Sinon (remarque, commentaire, simple information qui ne te demande rien, "
+    "phrase incompréhensible, conversation entre personnes), ne dis rien et ne fais rien : appelle seulement "
+    "end_conversation."
+)
 
 
 # French web radio streams. All MP3: the Voice PE does not decode AAC.
@@ -430,9 +439,16 @@ def _mark_outcome(tc_entry: dict, result: str) -> None:
         tc_entry["redo"] = True
 
 
+def _only(message: dict, *functions: str) -> bool:
+    """Whether the model's answer calls these functions and nothing else."""
+    calls = message.get("tool_calls") or ()
+    return bool(calls) and all(call["function"]["name"] in functions for call in calls)
+
+
 # The exchange log's replies to requests that got none
 NOTHING_HEARD = "[Rien compris]"
 NOT_FOR_US = "[Autre langue]"  # a follow-up in another language than its conversation's (AD-093)
+OTHER_VOICE = "[Autre voix]"  # a follow-up in another voice, which the model found was not for it (AD-134)
 LLM_FAILED = "[Erreur LLM: pas de réponse]"
 
 
@@ -524,6 +540,7 @@ class _Request:
     # acts, but it is a test's all the same: the tests' conversation, its log lines and its exchange say so (AD-100)
     test: bool = False
     said: Optional[str] = None  # the request's words; None for a shortcut, which has its calls alone
+    other_voice: bool = False  # a satellite's follow-up in another voice than its conversation's request (AD-134)
 
     @property
     def tag(self) -> Optional[str]:
@@ -658,6 +675,7 @@ class VoiceAssistantServer:
     _address = _request_attribute("address")
     _dry_run = _request_attribute("dry_run")
     _test = _request_attribute("test")
+    _other_voice = _request_attribute("other_voice")
     _test_tag = _request_attribute("tag")
     _said = _request_attribute("said")
 
@@ -675,6 +693,7 @@ class VoiceAssistantServer:
         # Sub-engines (initialized in start())
         self.tts = None  # tts.PhononTTS
         self.stt = None  # stt.ParakeetSTT
+        self.voiceprints = voiceprint.Voiceprints()  # without its model until start()
 
         # The server's one account, the first household's (AD-128)
         self.households[0].immich = Immich(IMMICH_URL, IMMICH_API_KEY) if IMMICH_API_KEY else None
@@ -816,9 +835,9 @@ class VoiceAssistantServer:
         from stt import ParakeetSTT
         from tts import PhononTTS
 
-        # Parakeet on the card, Phonon on the CPU, each on its own thread: loaded side by side
+        # Parakeet on the card, Phonon and CAM++ on the CPU, each on its own thread: loaded side by side
         self.stt, self.tts = ParakeetSTT(), PhononTTS()
-        await asyncio.gather(self.stt.init(), self.tts.init())
+        await asyncio.gather(self.stt.init(), self.tts.init(), asyncio.to_thread(self.voiceprints.load))
         self._gpu_retry_task = asyncio.create_task(self._back_to_gpu())
 
         await self.init_ha_clients()
@@ -1405,8 +1424,9 @@ class VoiceAssistantServer:
                     api.send_voice_assistant_event(VoiceAssistantEventType.VOICE_ASSISTANT_RUN_END, {})
                 elif heard:
                     # Speech, written as nothing: a red light alone left « Verrouille la porte d'entrée. » undone
-                    # (AD-094). The request said again is the conversation's, its language too (AD-093)
-                    self.conversation.language = None
+                    # (AD-094). The request said again is the conversation's, its language too (AD-093), and its
+                    # voice (AD-134)
+                    self.conversation.language = self.conversation.voiceprint = None
                     await self.text_to_speech(api, _ASK_AGAIN)
                 else:
                     await self.send_error_to_device(api, "STT failed")
@@ -1423,10 +1443,16 @@ class VoiceAssistantServer:
             )
             logger.info(f'STT_END sent: "{transcript}"')
 
-            # 2. LLM, « Un petit instant. » if it takes long
+            # 2. LLM, « Un petit instant. » if it takes long. A follow-up's voice is heard first, ~35 ms, for the
+            # model to be told of another; a wake word's, the conversation's, while it answers (AD-134)
             t0 = time.time()
+            heard = asyncio.create_task(self._hear_voice(audio_bytes, self.is_followup))
+            if self.is_followup and (alike := await heard) is not None:
+                entry["voice"] = alike
+                self._other_voice = alike < voiceprint.SAME
             async with self._wait_phrase(partial(self._say_wait_phrase, api)):
                 response_text = await self.process_with_llm(api, transcript)
+            await heard
             timings["llm"] = round(time.time() - t0, 2)
             # Capture conversation_id now — TTS triggers ESP follow-up which overwrites it
             entry.update(
@@ -1436,6 +1462,11 @@ class VoiceAssistantServer:
             )
             if not response_text:
                 await self.send_error_to_device(api, "LLM processing failed")
+                return
+            if response_text == OTHER_VOICE:
+                # The room talking: no reply, and the satellite, « thinking », goes idle
+                await self._thinking_settled()
+                api.send_voice_assistant_event(VoiceAssistantEventType.VOICE_ASSISTANT_RUN_END, {})
                 return
 
             # 3. TTS
@@ -1501,6 +1532,19 @@ class VoiceAssistantServer:
             or time.time() < self._followup_by.get(api, 0)
             or site.voice.busy
         )
+
+    async def _hear_voice(self, audio: bytes, follow_up: bool) -> Optional[float]:
+        """A satellite's request heard as a voice, for its conversation (`Conversation.heard`, AD-134): how alike a
+        follow-up's and the request's are, None when unknown. Never fails a request: an error leaves it unknown."""
+        conversation = self.conversation
+        try:
+            voice = await asyncio.to_thread(self.voiceprints.embed, audio)
+        except Exception:
+            logger.exception("Voice not told")
+            return None
+        if (alike := conversation.heard(voice, follow_up)) is not None:
+            logger.info(f"Follow-up's voice: {alike} like the request's")
+        return alike
 
     def _unanswered(self, transcript: str, follow_up: bool) -> Optional[str]:
         """What the log says of a transcript that gets no answer, or None for a request: nothing heard, or a
@@ -2821,7 +2865,8 @@ class VoiceAssistantServer:
     # === LLM ===
 
     async def process_with_llm(self, api: Optional[APIClient], text: str, dry_run: bool = False) -> Optional[str]:
-        """LLM via OpenAI-compatible API (local Ollama or cloud provider)"""
+        """LLM via OpenAI-compatible API (local Ollama or cloud provider): the reply, None when it gave none; and
+        `OTHER_VOICE`, nothing to say, only to the satellite's pipeline, which alone sets `_other_voice` (AD-134)."""
         from llm import chat_completion, claims_change, claims_completed_action, promises_action, without_promises
 
         self._dry_run = dry_run
@@ -2863,6 +2908,8 @@ class VoiceAssistantServer:
         self._event_asked = asks_event(text, conversation.last_messages)
         if conversation.called(_READINGS):
             context.append(_READ_AGAIN)
+        if self._other_voice:
+            context.append(_ANOTHER_VOICE)
 
         # Build messages
         messages = self._prompt_head(conversation)
@@ -2878,6 +2925,12 @@ class VoiceAssistantServer:
         )
         if not message:
             return None
+        # Told of another voice, the model found the words were not for it, or made of them an event nobody asked
+        # for (AD-133), a remark's doing: nothing said, nothing kept of the turn, the conversation as it was for
+        # whoever asked, the wake word again (AD-134)
+        if self._other_voice and _only(message, "end_conversation", *(() if self._event_asked else ["create_event"])):
+            logger.info("Another voice, not for the assistant: left unanswered")
+            return OTHER_VOICE
 
         # The turn as history keeps it: the calls and their results too. With only « ferme les volets
         # → C'est fait », the model answered the same request again from history, calling nothing
@@ -2999,7 +3052,7 @@ class VoiceAssistantServer:
             turn.extend({**m, "content": m["content"][:_HISTORY_RESULT_CHARS]} for m in tool_messages)
             # A goodbye needs no second round: with nothing left to do, gemma answered it in English
             # (« No problem, have a good night! ») or spent 500 tokens thinking, content empty
-            if all(tc["function"]["name"] == "end_conversation" for tc in message["tool_calls"]):
+            if _only(message, "end_conversation"):
                 response = (message.get("content") or "").strip() or "Avec plaisir, à bientôt !"
                 save_to_history(response)
                 return response
@@ -3505,11 +3558,15 @@ class VoiceAssistantServer:
             logger.exception("TTS error")
             raise
 
+    async def _thinking_settled(self) -> None:
+        """Until the satellite, sent STT_VAD_END, can take a RUN_END: one within a few ms it ignores, and stays
+        thinking (AD-036)."""
+        await asyncio.sleep(self._thinking_since + _THINKING_SETTLES - time.monotonic())
+
     async def send_error_to_device(self, api: APIClient, error_message: str):
         """Send an error event and end the pipeline."""
         logger.error(f"Sending error to ESP: {error_message}")
-        # An LLM down fails within ms of the "thinking" (AD-036)
-        await asyncio.sleep(self._thinking_since + _THINKING_SETTLES - time.monotonic())
+        await self._thinking_settled()  # an LLM down fails within ms of the "thinking"
         try:
             api.send_voice_assistant_event(
                 VoiceAssistantEventType.VOICE_ASSISTANT_ERROR,

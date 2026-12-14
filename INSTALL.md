@@ -57,7 +57,8 @@ docker exec ollama sh -c 'printf "FROM gemma4:12b\nPARAMETER num_ctx 8192\n" > /
 
 The TTS model, Phonon 40M French, downloads at the first start (~75 MB, into Hugging Face's cache)
 with the token of an account that accepted its conditions; log it in once, as the service's user.
-Later starts read the cache, network or not.
+Later starts read the cache, network or not. The voices' model, CAM++ (28 MB, public), downloads there too;
+without it a follow-up is answered whoever speaks (AD-134).
 
 ```bash
 sudo venv/bin/hf auth login

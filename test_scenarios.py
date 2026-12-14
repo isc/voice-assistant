@@ -678,6 +678,36 @@ def from_satellite(server):
     server._client = None
 
 
+def other_voice(server):
+    """The satellite's follow-up, in another voice than its conversation's request (AD-134)."""
+    from_satellite(server)
+    server._other_voice = True
+
+
+def flight_home(server):
+    """The satellite's request, the flight home in the calendar (AD-133's `FLIGHT_HOME`)."""
+    from_satellite(server)
+    FLIGHT_HOME(server)
+
+
+def unanswered(t):
+    from voice_server import OTHER_VOICE
+
+    return t.reply == OTHER_VOICE and not t.calls and not t.sent, "left unanswered, nothing done"
+
+
+def answered(*functions: str):
+    """Answered, with a call to each of these."""
+
+    def check(t):
+        from voice_server import OTHER_VOICE
+
+        called = {c["function"] for c in t.calls}
+        return t.reply != OTHER_VOICE and set(functions) <= called, f"answered, calling {functions or 'what it needs'}"
+
+    return check
+
+
 def number(value: str) -> str:
     """A pattern of a number with decimals as a reply may write it: 19,9, 19.9, 19 virgule 9."""
     whole, decimals = value.split(".")
@@ -1023,6 +1053,37 @@ SCENARIOS = [
         ("Tu peux répéter ?", says(r"17,9"), {}),
         ("Merci, c'est tout.", lambda t: (
             not any(c["function"] in ("get_sensor", "get_state", "get_weather") for c in t.calls), "nothing read"), {}),
+    ]),
+    # A satellite's follow-up in another voice than the request's (AD-134): the room's talk is left unanswered. Paris,
+    # 2026-12-14: « On atterrit à 15h15 », said to someone else and written so, put a wedding in the calendar
+    ("AD-134 a remark to someone else", "paris", {}, [
+        (f"On arrive à quelle heure le {FLIGHT_SAID} à Paris ?", answered("query_calendar"), flight_home),
+        ("On est marries à 15h15.", unanswered, other_voice),
+    ]),
+    ("AD-134 a remark after nothing found", "paris", {}, [
+        (f"On arrive à quelle heure le {FLIGHT_SAID} à Paris ?", answered("query_calendar"), from_satellite),
+        ("On est marries à 15h15.", unanswered, other_voice),
+    ]),
+    ("AD-134 the room's talk", "paris", {}, [
+        ("Tu peux ouvrir les volets du salon ?", answered("open_cover"), from_satellite),
+        ("De toute façon sur le volet beaucoup, je sais pas.", unanswered, other_voice),
+    ]),
+    # Another voice is the family's too: a riddle's answer, a child's request after a parent's
+    ("AD-134 another voice answers", "paris", {}, [
+        ("Fais une devinette où tu ne dis pas la réponse.", answered(), from_satellite),
+        ("Une banane.", answered(), other_voice),
+    ]),
+    ("AD-134 another voice asks", "paris", {}, [
+        ("Tu peux nous montrer un okapi ?", answered("show_image"), from_satellite),
+        ("Cherche une chambre bleue, toute bleue.", answered(), other_voice),
+    ]),
+    ("AD-134 another voice answers the question", "paris", {}, [
+        ("Tu peux mettre un minuteur ?", answered(), from_satellite),
+        ("Dix minutes.", answered("set_timer"), other_voice),
+    ]),
+    ("AD-134 another voice orders", "paris", {}, [
+        ("Tu peux ouvrir les volets du salon ?", answered("open_cover"), from_satellite),
+        ("Non, ferme-les.", answered("close_cover"), other_voice),
     ]),
     # Air conditioners (AD-130): Strasbourg's, which « éteins la clim » did not find and « à 20 degrés » left off
     ("AD-130 on, off", "strasbourg", {}, [

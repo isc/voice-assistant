@@ -6,7 +6,8 @@ Les données du jour, dans {data} :
   ce que Parakeet a transcrit (`transcript`), une seconde transcription par Whisper large-v3 du même
   audio (`whisper`, quand il y a un enregistrement), les appels d'outils et leurs résultats
   (`failed` : rien n'a été fait), la réponse, les temps de chaque étape, le site et l'appareil.
-  `[Rien compris]` : aucune parole transcrite.
+  `[Rien compris]` : aucune parole transcrite. `[Autre langue]`, `[Autre voix]` : une relance laissée sans
+  réponse, la pièce qui parle (AD-093, AD-134) ; `voice` : ressemblance de sa voix avec celle de la demande.
 - `journal.log` : le journal du serveur pour la journée (prompts, appels de fonctions, erreurs).
 - `previous.md` : ce que les revues précédentes ont déjà corrigé ou proposé, puis les propositions
   encore ouvertes dans la liste « À traiter » d'Ivan, chacune avec son identifiant.

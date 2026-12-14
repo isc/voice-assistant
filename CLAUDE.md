@@ -10,6 +10,7 @@ It runs on a Linux server with an NVIDIA GPU, charras ([Deployment](#deployment-
 ESP (wake word) ─┐
 Phone (web app) ─┴→ audio stream → voice_server.py / web_ui.py
                                    ├─ stt.py (Parakeet: onnx-asr on CUDA) → transcript
+                                   ├─ voiceprint.py (CAM++, CPU) → whether a follow-up is in the voice that asked
                                    ├─ llm.py (OpenAI-compatible: Ollama, or cloud) → tool calls or text
                                    │    ├─ ha_client.py → Home Assistant REST API
                                    │    ├─ weather.py → Open-Meteo API (free, no key)
@@ -33,7 +34,7 @@ about with the Read tool; **`cat` or `grep` does not load it: read it yourself b
 | A request: pipeline, sites, tool loop, history, prompt, follow-ups | `voice_server.py`, `llm.py`, `sites.py`, `vad.py`, `language.py`, `recordings.py` | `conversation.md` |
 | The home's devices: names and rooms, heating, locks, doors, alarm, vacuum | `ha_client.py`, `vacuum_schedules.py` | `devices.md` |
 | The web app, its access, push, timers | `web_ui.py`, `static/`, `push.py`, `timer.py` | `web-app.md` |
-| STT, TTS, the GPU shared with Ollama | `stt.py`, `tts.py`, `onnx_gpu.py`, `requirements.txt` | `speech-gpu.md` |
+| STT, TTS, voices, the GPU shared with Ollama | `stt.py`, `tts.py`, `voiceprint.py`, `onnx_gpu.py`, `requirements.txt` | `speech-gpu.md` |
 | Spotify, pictures, the family's photos | `spotify.py`, `images.py`, `photos.py` | `music-pictures.md` |
 | Weather, places, the calendar | `weather.py`, `places.py`, `calendar_client.py`, `setup_calendar.py` | `services.md` |
 

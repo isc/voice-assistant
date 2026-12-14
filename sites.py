@@ -21,6 +21,7 @@ from typing import Any, Mapping, Optional
 from yarl import URL
 
 from ha_client import LOCAL_CONFIG, read_config
+import voiceprint
 from language import HOME, language_of
 from timer import TimerManager
 
@@ -45,6 +46,8 @@ class Conversation:
     # That of its last request after a wake word: a follow-up in another isn't one (AD-093). None when that request
     # came out of Parakeet as nothing: the one asked again sets it (AD-094)
     language: Optional[str] = HOME
+    # Its voice, that of its last request after a wake word (voiceprint.Voiceprints.embed); None when unknown (AD-134)
+    voiceprint: Optional[Any] = None
 
     def called(self, functions: set[str]) -> bool:
         """Whether the history holds a call to one of these."""
@@ -75,6 +78,16 @@ class Conversation:
             logger.info(f"Follow-up in {language}, the conversation in {self.language}: not a request")
             return False
         return True
+
+    def heard(self, voice: Optional[Any], follow_up: bool) -> Optional[float]:
+        """How alike a follow-up's voice and the conversation's are (`voiceprint.alike`), None when either is unknown.
+        A request after a wake word gives the conversation its voice, as does a follow-up when it has none: a request
+        too short to tell, or asked again (AD-094). Another voice may be the room talking, which the model is told
+        (AD-134)."""
+        if not follow_up or self.voiceprint is None:
+            self.voiceprint = voice
+            return None
+        return None if voice is None else voiceprint.alike(self.voiceprint, voice)
 
 
 @dataclass(eq=False)
