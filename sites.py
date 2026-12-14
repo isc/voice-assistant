@@ -52,10 +52,15 @@ class Conversation:
         return any(call["function"]["name"] in functions for call in calls)
 
     @property
+    def last_messages(self) -> list[dict]:
+        """The last exchange kept: its request, its calls and their results, the reply."""
+        start = max((i for i, message in enumerate(self.history) if message["role"] == "user"), default=0)
+        return self.history[start:]
+
+    @property
     def last_exchange(self) -> str:
         """What was said in the last exchange kept: the request, its calls' results, the reply."""
-        start = max((i for i, message in enumerate(self.history) if message["role"] == "user"), default=0)
-        return "\n".join(message.get("content") or "" for message in self.history[start:])
+        return "\n".join(message.get("content") or "" for message in self.last_messages)
 
     def is_request(self, transcript: str, follow_up: bool) -> bool:
         """Whether a transcript is a request: a follow-up in another language than the conversation's is the

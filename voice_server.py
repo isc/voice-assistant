@@ -70,6 +70,7 @@ from ha_client import (
 )
 from images import find_image
 from photos import Immich, Slideshow, summary
+from calendar_client import EVENT_WRITES, asks_event
 from places import address_of, day_said, find_place
 from push import Push
 from recordings import RECORDINGS_DAYS, Recordings
@@ -123,6 +124,32 @@ def _in_app(text: str) -> ToolResult:
 # attic's temperature, the weather, an air conditioner turned off since were said from the history, 30 times out of 30.
 # In the system prompt, it cost a request that reads nothing: « ouvre à la personne qui sonne » went to the other home (AD-132)
 _READINGS = {"get_state", "get_sensor", "get_weather"}
+# Calls that change nothing: a reply after them alone has nothing done to announce (AD-133)
+_READS = _READINGS | {"query_calendar", "find_place"}
+# What a reply says that no call of its turn backs, each challenged once: what the log calls it, what the model is told.
+# A turn ends with its reply: nothing keeps a promise made in it
+_CHALLENGES = {
+    # « c'est fait, j'ai ouvert les volets », nothing called: false by construction (AD-078)
+    "no call": (
+        "Action claimed with no function call",
+        "Tu viens d'annoncer une action, faite ou à faire, alors que tu n'as appelé AUCUNE fonction : rien n'a été "
+        "fait. Appelle maintenant les fonctions nécessaires. Si la demande n'exige aucune action, réponds sans "
+        "prétendre agir.",
+    ),
+    # The calendar read, two lessons found, « c'est fait, j'ai annulé les deux cours », none deleted (AD-133)
+    "read": (
+        "Change claimed after calls that only read",
+        "Tu annonces un changement alors que tu n'as fait que lire : rien n'a été changé. Appelle maintenant la "
+        "fonction qui le fait ; s'il faut d'abord une précision, demande-la sans prétendre avoir agi.",
+    ),
+    # update_event had nothing to change: « je vais essayer de le retirer de votre agenda tout de suite » (AD-133)
+    "promise": (
+        "Action promised after a call that failed",
+        "Tu annonces que tu vas agir, mais ta réponse termine ce tour : rien de plus ne sera fait après elle. "
+        "Appelle maintenant la fonction qu'il faut, ou dis ce qui n'a pas pu être fait, sans rien promettre.",
+    ),
+}
+_NOT_DONE = "Désolé, je n'ai pas réussi à faire ça."  # the reply in place of a claim the challenge did not undo
 _READ_AGAIN = (
     "Un état, une mesure et la météo changent : relis-les à chaque fois qu'on te les demande, même si tu viens de les "
     "donner dans la conversation."
@@ -307,6 +334,12 @@ _REDOABLE = {
 }  # fmt: skip
 
 
+# create_event for a remark (« on est marries à 15h15 »): refused, and the question left to the model (AD-133)
+_NO_EVENT_ASKED = (
+    "Rien n'a été fait : la demande ne dit pas d'ajouter un événement à l'agenda. Réponds à ce qui est dit ; "
+    "s'il y a un rendez-vous à noter, demande s'il faut l'ajouter à l'agenda."
+)
+
 # A timer due more than this long ago is not rung, its satellite away or the server down then (AD-127)
 _TOO_LATE = 15 * 60
 
@@ -483,6 +516,7 @@ class _Request:
     which_climate: bool = False  # the request wants one air conditioner on and does not say which (AD-130)
     heating_on: bool = False  # the request turns on and names no mode: the heating goes to Auto (AD-082)
     cover_all_the_way: Optional[str] = None  # open_cover or close_cover: the request says not how far (AD-099)
+    event_asked: bool = True  # the request asks for an event, or follows one; a shortcut has its calls alone (AD-133)
     client: Optional[str] = None  # the web app's browser that asks, whose conversation it is (AD-061)
     address: Optional[str] = None  # through Funnel, the internet address it came from (AD-050, AD-070)
     dry_run: bool = False  # a test's (AD-047): its log lines say so, and the nightly review leaves them out (AD-085)
@@ -619,6 +653,7 @@ class VoiceAssistantServer:
     _which_climate = _request_attribute("which_climate")
     _heating_on = _request_attribute("heating_on")
     _cover_all_the_way = _request_attribute("cover_all_the_way")
+    _event_asked = _request_attribute("event_asked")
     _client = _request_attribute("client")
     _address = _request_attribute("address")
     _dry_run = _request_attribute("dry_run")
@@ -1712,11 +1747,18 @@ class VoiceAssistantServer:
                 start_date=arguments.get("start_date", ""),
                 end_date=arguments.get("end_date"),
                 search=arguments.get("search"),
+                said=self._said,
             )
 
-        if function_name in ("create_event", "update_event"):
+        if refused := self._refused(function_name, arguments):
+            return refused
+        if function_name in EVENT_WRITES:
             if not self.calendar_client:
                 return "Agenda non disponible"
+            if function_name == "delete_event":
+                return await self.calendar_client.delete_event(
+                    event=arguments.get("event", ""), date=arguments.get("date", ""), made=self.conversation.events
+                )
             # A place's name said (« au bistrot Le Récepteur ») is kept as its address when one nearby bears it (AD-072)
             if location := arguments.get("location"):
                 location = await address_of(location, self.ha_client and self.ha_client.home) or location
@@ -1738,8 +1780,6 @@ class VoiceAssistantServer:
                 made=self.conversation.events,
             )
 
-        if refused := self._refused(function_name, arguments):
-            return refused
         # Media player tools (radio + volume) — default to the current ESP speaker,
         # fall back to HA media_player entities when a room is named.
         if function_name in ("play_music", "music_control"):
@@ -1910,8 +1950,8 @@ class VoiceAssistantServer:
 
     def _refused(self, function_name: str, arguments: dict) -> Optional[str]:
         """What a call gets without running, by what it says alone, else None; dry runs get it too (AD-047): another
-        household's home (AD-128), a speaker this home does not have, every room unasked (AD-058), and from the
-        satellite, what only a tap in the web app does (AD-068, AD-083)."""
+        household's home (AD-128), a speaker this home does not have, every room unasked (AD-058), an event nobody
+        asked for (AD-133), and from the satellite, what only a tap in the web app does (AD-068, AD-083)."""
         if self._home_out_of_reach(function_name, arguments):
             logger.warning(f"Not a home of this household: {function_name}({arguments}) refused")
             return _NO_SUCH_HOME
@@ -1920,6 +1960,9 @@ class VoiceAssistantServer:
         if self._which_climate and function_name in self._CLIMATE_ON_TOOLS:
             if self.ha_client.climates.keys() & self._devices_reached(function_name, arguments):
                 return _WHICH_ROOM
+        if function_name == "create_event" and not self._event_asked:
+            logger.warning(f"No event asked for: create_event({arguments}) refused")
+            return _NO_EVENT_ASKED
         if function_name in _CONFIRMABLE and not self._client:  # a browser of the web app, where the button shows
             logger.warning(f"{function_name} refused, not from the web app: {arguments}")
             return _CONFIRMABLE[function_name].refusal
@@ -2779,7 +2822,7 @@ class VoiceAssistantServer:
 
     async def process_with_llm(self, api: Optional[APIClient], text: str, dry_run: bool = False) -> Optional[str]:
         """LLM via OpenAI-compatible API (local Ollama or cloud provider)"""
-        from llm import chat_completion, claims_completed_action
+        from llm import chat_completion, claims_change, claims_completed_action, promises_action, without_promises
 
         self._dry_run = dry_run
         logger.info(f'LLM input: "{text}"')
@@ -2817,6 +2860,7 @@ class VoiceAssistantServer:
         conversation = self.conversation
         self._continue(conversation)
         self._climate_before = names_the_climate(conversation.last_exchange)
+        self._event_asked = asks_event(text, conversation.last_messages)
         if conversation.called(_READINGS):
             context.append(_READ_AGAIN)
 
@@ -2851,41 +2895,43 @@ class VoiceAssistantServer:
         # on became « Désolé, je n'ai pas réussi à faire ça » (2026-11-15)
         said_before = {m["content"].strip() for m in conversation.history if m["role"] == "assistant" and m.get("content")}
 
-        def unbacked_claim(text):
-            return not self._last_tool_calls and text not in said_before and claims_completed_action(text)
+        def unbacked(text) -> Optional[str]:
+            """What a reply says that no call of this turn backs, as _CHALLENGES names it, else None."""
+            calls = self._last_tool_calls
+            if any(tc.get("failed") for tc in calls) and promises_action(text):
+                return "promise"
+            if text in said_before:
+                return None
+            if not calls:
+                return "no call" if claims_completed_action(text) else None
+            return "read" if all(tc["function"] in _READS for tc in calls) and claims_change(text) else None
 
-        # Tool call loop: keep calling LLM until it returns text (max 3 rounds)
+        # Tool call loop: keep calling LLM until it returns text (max 3 rounds of calls). A challenge is no round
+        # of calls, but is made only while one is left: the calls it gets must run
         self._last_tool_calls = []
         done: dict[tuple, str] = {}  # (function, arguments) -> result, this turn
-        max_rounds = 3
-        challenged_empty_claim = False
-        for round_num in range(max_rounds):
+        rounds_left = 3
+        challenged = False
+        while True:
             if "tool_calls" not in message or not message["tool_calls"]:
-                # The model sometimes answers "c'est fait, j'ai ouvert les volets"
-                # having called nothing at all. With no tool call behind it, that
-                # claim is false by construction. Give it one chance to actually
-                # act before the answer reaches the user.
+                # The model sometimes answers "c'est fait, j'ai ouvert les volets" having called nothing at all,
+                # or what its calls do not back (_CHALLENGES). Give it one chance to actually act before the
+                # answer reaches the user.
                 claim = (message.get("content") or "").strip()
-                if not challenged_empty_claim and unbacked_claim(claim):
-                    challenged_empty_claim = True
-                    logger.warning(f"Action claimed with no function call: {claim!r} — challenging")
+                if rounds_left and not challenged and (kind := unbacked(claim)):
+                    challenged = True
+                    what, challenge = _CHALLENGES[kind]
+                    logger.warning(f"{what}: {claim!r} — challenging")
                     messages.append(message)
-                    messages.append(
-                        {
-                            "role": "system",
-                            "content": (
-                                "Tu viens d'annoncer une action, faite ou à faire, alors que tu n'as "
-                                "appelé AUCUNE fonction : rien n'a été fait. Appelle maintenant les "
-                                "fonctions nécessaires. Si la demande n'exige aucune action, réponds "
-                                "sans prétendre agir."
-                            ),
-                        }
-                    )
+                    messages.append({"role": "system", "content": challenge})
                     message = await chat_completion(LLM_URL, LLM_API_KEY, LLM_MODEL, messages, tools=tools)
                     if not message:
                         break
                     continue
                 break
+            if not rounds_left:
+                break
+            rounds_left -= 1
 
             # Run this round's calls concurrently. An HA service call blocks until
             # the device acknowledges — ~0.5-1.8s for a Velux over HomeKit, vs 14ms
@@ -2973,6 +3019,7 @@ class VoiceAssistantServer:
                 save_to_history(response)
                 return response
 
+        message = message or {}  # a challenge the model did not answer
         if message.get("tool_calls"):
             names = [tc["function"]["name"] for tc in message["tool_calls"]]
             logger.warning(f"Round limit reached, calls not run: {names}")
@@ -2980,6 +3027,9 @@ class VoiceAssistantServer:
         if self._last_tool_calls:
             # LLM returned text after tool execution
             response = (message.get("content") or "").strip()
+            if kind := unbacked(response):
+                logger.error(f"{_CHALLENGES[kind][0]}, the challenge past: {response!r}")
+                response = (without_promises(response) if kind == "promise" else "") or _NOT_DONE
             if not response:
                 response = _results_said(tc.get("result") for tc in self._last_tool_calls)
             save_to_history(response)
@@ -2993,11 +3043,10 @@ class VoiceAssistantServer:
 
         # Last resort: never hand back a claim of an action that never ran. Safe
         # because we only get here with zero tool calls executed this turn.
-        if unbacked_claim(content):
+        if unbacked(content):
             logger.error(f"Unbacked action claim survived the challenge: {content!r}")
-            response = "Désolé, je n'ai pas réussi à faire ça."
-            save_to_history(response)
-            return response
+            save_to_history(_NOT_DONE)
+            return _NOT_DONE
 
         logger.info(f'LLM response: "{content}"')
         if content:

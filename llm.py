@@ -25,25 +25,35 @@ REASONING_EFFORT = os.environ.get("LLM_REASONING_EFFORT", "")
 # essayer de le rouvrir »): a retry after « ça n'a pas marché » is where the
 # model answered with no call at all (AD-078). A check is a call too, done or
 # promised: « je vais vérifier son état », « j'ai vérifié », and nothing read (AD-082).
-_PAST = (
-    "ouvert|ferm|allum|eteint|regl|lanc|programm|activ|desactiv|mis|baiss|mont|verrouill|verifi|regard|control"
-    "|arm|desarm|renvoy"
+# The calendar's verbs too: « je vais le supprimer de l'agenda », and nothing deleted (AD-133).
+_DONE = (
+    "ouvert|ferm|allum|eteint|regl|lanc|programm|activ|desactiv|mis|baiss|mont|verrouill|arm|desarm|renvoy"
+    "|supprim|retir|effac|enlev|ajout|annul"
 )
+_PAST = f"{_DONE}|verifi|regard|control"
 _PRESENT = (
     "ferme|ouvre|allume|eteins|regle|lance|programme|mets|baisse|monte|verrouille|verifie|regarde|controle|renvoie"
+    "|supprime|retire|efface|enleve|ajoute|annule"
 )
 _INFINITIVE = (
     "ouvrir|fermer|allumer|eteindre|regler|lancer|programmer|mettre|baisser|monter|verrouiller|activer|desactiver"
-    "|verifier|regarder|controler|armer|desarmer|renvoyer"
+    "|verifier|regarder|controler|armer|desarmer|renvoyer|supprimer|retirer|effacer|enlever|ajouter|annuler"
 )
+# What is to come: « je vais le rouvrir », any promised attempt (« je vais essayer de forcer l'ouverture »)
+_PROMISE = (
+    rf"\bje vais (?:(?:essayer|tenter) (?:de |d'))?(?:(?:le|la|les|lui|leur|te|vous) |l')?(?:re|r)?(?:{_INFINITIVE})\b|"
+    r"\bje vais (?:(?:essayer|tenter) d|reessayer\b)|\bje (?:re)?essaie\b"
+)
+_ACTION_PROMISE = re.compile(_PROMISE)
+# Something changed, not looked at: what a read does not back
+_ACTION_DONE = re.compile(rf"c'est fait|j'ai (?:bien )?(?:re|r)?(?:{_DONE})")
 _ACTION_CLAIM = re.compile(
     r"c'est fait|c'est entendu|voila|je m'en occupe|"
     rf"j'ai (?:bien )?(?:re|r)?(?:{_PAST})|"
-    rf"\bje (?:re|r)?(?:{_PRESENT})\b|"
-    rf"\bje vais (?:(?:essayer|tenter) (?:de |d'))?(?:(?:le|la|les|lui|leur|te|vous) |l')?(?:re|r)?(?:{_INFINITIVE})\b|"
-    # Any promised attempt, and an order named as a noun (« je vais essayer de forcer
-    # l'ouverture », « je viens de renvoyer l'ordre »): the model rephrases its retries.
-    r"\bje vais (?:essayer|tenter|reessayer) d|\bje (?:re)?essaie\b|"
+    # « j'ajoute », « je l'ajoute à votre agenda » too, and nothing added (AD-133)
+    rf"(?:\bje |\bj')(?:(?:le|la|les|lui|leur|te|vous) |l')?(?:re|r)?(?:{_PRESENT})\b|"
+    rf"{_PROMISE}|"
+    # An order named as a noun (« je viens de renvoyer l'ordre »): the model rephrases its retries.
     r"\bje (?:viens de |viens d'|vais )?\w+ (?:l'ouverture|la fermeture|l'ordre|la commande)\b|"
     # The sound moved, whatever the verb: « je laisse le son sur la Sonos de la cuisine », the music
     # on the Nest Hub (2026-10-26). By its object, as « laisser » and « passer » say other things
@@ -59,8 +69,29 @@ def claims_completed_action(text: str) -> bool:
     out: « souhaitez-vous que je lance de la musique ? » offers an action, and
     challenging it once pushed the model into playing music nobody asked for.
     """
-    flat = fold(text or "").replace("’", "'")
-    return bool(_ACTION_CLAIM.search(re.sub(r"[^.!?]*\?", "", flat)))
+    return bool(_ACTION_CLAIM.search(_asserted(text)))
+
+
+def _asserted(text: str) -> str:
+    """A reply folded, its questions left out."""
+    return re.sub(r"[^.!?]*\?", "", fold(text or "").replace("’", "'"))
+
+
+def claims_change(text: str) -> bool:
+    """Whether a reply says something was changed. After calls that only read, nothing was: the calendar read, two
+    lessons found, « c'est fait, j'ai annulé les deux cours de piano », and neither deleted (AD-133)."""
+    return bool(_ACTION_DONE.search(_asserted(text)))
+
+
+def promises_action(text: str) -> bool:
+    """Whether a reply says an action is about to be done or tried. A turn ends with its reply: after a call that
+    failed, nothing keeps that promise (« je vais essayer de le retirer de votre agenda tout de suite », AD-133)."""
+    return bool(_ACTION_PROMISE.search(_asserted(text)))
+
+
+def without_promises(text: str) -> str:
+    """A reply without the sentences that promise an action."""
+    return " ".join(s for s in re.split(r"(?<=[.!?…])\s+", text.strip()) if not promises_action(s))
 
 
 # Each mode of arm_alarm (ha_client.ALARM_MODES) as a request says it; « partielle » is Somfy's night mode (AD-083)
@@ -209,7 +240,8 @@ def get_tool_definitions(
             {
                 "name": "query_calendar",
                 "description": (
-                    "Consulter l'agenda : rendez-vous, trajets en train ou en avion réservés, vacances. "
+                    "Consulter l'agenda : rendez-vous, trajets en train ou en avion réservés, vacances ; l'heure "
+                    "d'un départ ou d'une arrivée (« on arrive à quelle heure samedi ? »). "
                     "Chercher des événements par date ou mot-clé. "
                     "Dès que la demande couvre une période (« cette semaine », « ce week-end », "
                     "« en août », « dans les prochains jours »), renseigne OBLIGATOIREMENT end_date : "
@@ -241,7 +273,8 @@ def get_tool_definitions(
             {
                 "name": "create_event",
                 # « rajoute sur ce rendez-vous qu'il a lieu au… » made a second event (2026-10-19, AD-072). A
-                # reminder was six alarms named « Rappel », which said nothing of it (2026-12-11, AD-126)
+                # reminder was six alarms named « Rappel », which said nothing of it (2026-12-11, AD-126). Called
+                # for a remark too, whatever is written here: the server refuses that call (AD-133)
                 "description": (
                     "Ajouter un nouvel événement à l'agenda. Jamais pour changer un événement déjà dans "
                     "l'agenda : c'est update_event. Aussi pour un rappel à une heure ou un jour (« rappelle-moi "
@@ -295,6 +328,23 @@ def get_tool_definitions(
                             "description": "Nouvelle durée en minutes, seulement si elle change",
                         },
                         "title": {"type": "string", "description": "Nouveau titre, seulement s'il est renommé"},
+                    },
+                    "required": ["event", "date"],
+                },
+            },
+            {
+                # A tool of its own, not a flag of update_event: a change can then never delete (AD-133)
+                "name": "delete_event",
+                "description": (
+                    "Supprimer un événement de l'agenda, quand on le demande (« supprime-le », « annule le "
+                    "dentiste de jeudi », « enlève ce rendez-vous »). Si plusieurs peuvent être celui-là, "
+                    "demande lequel."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "event": {"type": "string", "description": "Titre de l'événement à supprimer, tel quel"},
+                        "date": {"type": "string", "description": "Sa date au format AAAA-MM-JJ"},
                     },
                     "required": ["event", "date"],
                 },

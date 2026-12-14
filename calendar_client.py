@@ -1,6 +1,6 @@
 """Google Calendar client for the voice assistant.
 
-Provides async methods to query and create calendar events using the
+Provides async methods to query, create, change and delete calendar events using the
 Google Calendar API. The underlying google-api-python-client is synchronous,
 so all API calls run in a thread pool via asyncio.to_thread().
 """
@@ -10,10 +10,12 @@ import json
 import locale
 import logging
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from ha_client import words
+from ha_client import fold, words
+from places import DAYS
 from timer import _format_remaining
 
 try:
@@ -113,6 +115,7 @@ class CalendarClient:
         start_date: str,
         end_date: str | None = None,
         search: str | None = None,
+        said: str = "",
     ) -> str:
         """Query calendar events for a date range.
 
@@ -120,6 +123,7 @@ class CalendarClient:
             start_date: Start date in YYYY-MM-DD format.
             end_date: End date in YYYY-MM-DD format. Defaults to start_date.
             search: Optional text to search in event titles.
+            said: The request, whose weekday for that date is said back when it is another (AD-133).
 
         Returns:
             JSON string with events list for the LLM.
@@ -153,13 +157,13 @@ class CalendarClient:
 
         try:
             events = await self._events(start_dt, end_dt, search)
-            note = None
+            notes = [slip] if (slip := _weekday_slip(said, start_dt)) else []
             # Nothing found in a period (« le train ce week-end »): its events, for the LLM to recognise
             # the one asked. A week at most: a month of events would fill the 8K-token context
             period_end = end_dt if end_date else day_end
             if search and not events and period_end - start_dt <= timedelta(days=7):
                 events = await self._events(start_dt, period_end, None)
-                note = f"Aucun événement ne contient « {search} » : voici tous ceux de la période"
+                notes.append(f"Aucun événement ne contient « {search} » : voici tous ceux de la période")
         except Exception as e:
             logger.error(f"Calendar query failed: {e}")
             return _error("Erreur lors de la consultation de l'agenda")
@@ -171,8 +175,8 @@ class CalendarClient:
             period = _format_date_fr(start_dt)
 
         result = {"events": events, "period": period, "count": len(events)}
-        if note:
-            result["note"] = note
+        if notes:
+            result["note"] = ". ".join(notes)
         return json.dumps(result, ensure_ascii=False)
 
     async def _events(self, start_dt: datetime, end_dt: datetime, search: str | None) -> list[dict]:
@@ -272,9 +276,7 @@ class CalendarClient:
         made: list[str] | None = None,
     ) -> str:
         """Change an event already in the calendar: its title, start, duration or place. Patched, never created again:
-        « ajoute le lieu à ce rendez-vous » made a second (AD-072). The event is found on its day: by the words of its
-        title among those the conversation made (`made`), then among all; when the request names none (« ce
-        rendez-vous »), the one it made that day."""
+        « ajoute le lieu à ce rendez-vous » made a second (AD-072). The event is found on its day (_one_event)."""
         if not self._service:
             return _error("Agenda non disponible")
         tz = ZoneInfo(_time_zone())
@@ -287,23 +289,9 @@ class CalendarClient:
             return _error(
                 f"Date invalide: {date} {start_datetime or ''} (format attendu: AAAA-MM-JJ, AAAA-MM-JJ HH:MM)"
             )
-        try:
-            items = await self._items(day, day + timedelta(days=1))
-        except Exception as e:
-            logger.error(f"Calendar query failed: {e}")
-            return _error("Erreur lors de la consultation de l'agenda")
-
-        mine = [item for item in items if item["id"] in (made or ())]
-        unnamed = len(mine) == 1 and not _title_words(event)
-        found = _matching(mine, event) or _matching(items, event) or (mine if unnamed else [])
-        if len(found) != 1:
-            # « Rien n'a été fait » first: told « Lequel ? » alone, the model answered « C'est fait »
-            listed = ", ".join(f"{e['title']} ({e['start']})" for e in map(_format_event, found or items))
-            which = f"« {event} » le {_format_date_fr(day)}"
-            if found:
-                return _error(f"Rien n'a été fait : plusieurs événements {which} : {listed}")
-            return _error(f"Rien n'a été fait : aucun événement {which}. Ce jour-là : {listed or 'aucun'}")
-        item = found[0]
+        item = await self._one_event(event, day, made)
+        if isinstance(item, str):
+            return item
 
         body = {}
         if title:
@@ -324,7 +312,7 @@ class CalendarClient:
             body["start"] = {"dateTime": start_dt.isoformat(), "timeZone": _time_zone()}
             body["end"] = {"dateTime": (start_dt + length).isoformat(), "timeZone": _time_zone()}
         if not body:
-            return _error("Rien à modifier : préciser le lieu, l'heure, la durée ou le titre")
+            return _error("Rien à modifier : préciser le lieu, l'heure, la durée ou le titre. Le supprimer : delete_event")
 
         try:
             async with self._lock:
@@ -338,9 +326,58 @@ class CalendarClient:
         """Execute the events.patch API call (runs in thread)."""
         return self._service.events().patch(calendarId="primary", eventId=event_id, body=body).execute()
 
+    async def delete_event(self, event: str, date: str, made: list[str] | None = None) -> str:
+        """Delete one event, found on its day as update_event finds it: none goes when the words name several, or
+        none (AD-133). Of a repeated event, that day's alone. Google keeps it 30 days in the calendar's bin."""
+        if not self._service:
+            return _error("Agenda non disponible")
+        try:
+            day = datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=ZoneInfo(_time_zone()))
+        except ValueError:
+            return _error(f"Date invalide: {date} (format attendu: AAAA-MM-JJ)")
+        item = await self._one_event(event, day, made)
+        if isinstance(item, str):
+            return item
+        try:
+            async with self._lock:
+                await asyncio.to_thread(self._delete_event, item["id"])
+        except Exception as e:
+            logger.error(f"Calendar event deletion failed: {e}")
+            return _error("Erreur lors de la suppression de l'événement")
+        if made and item["id"] in made:
+            made.remove(item["id"])
+        return json.dumps({"status": "deleted", **_format_event(item)}, ensure_ascii=False)
+
+    def _delete_event(self, event_id: str) -> None:
+        """Execute the events.delete API call (runs in thread)."""
+        self._service.events().delete(calendarId="primary", eventId=event_id).execute()
+
+    async def _one_event(self, event: str, day: datetime, made: list[str] | None) -> dict | str:
+        """The one event of that day a call names, or the error to answer it with: by the words of its title among
+        those the conversation made (`made`), then among all; when the call names none (« ce rendez-vous »), the
+        one it made that day."""
+        try:
+            items = await self._items(day, day + timedelta(days=1))
+        except Exception as e:
+            logger.error(f"Calendar query failed: {e}")
+            return _error("Erreur lors de la consultation de l'agenda")
+
+        mine = [item for item in items if item["id"] in (made or ())]
+        unnamed = len(mine) == 1 and not _title_words(event)
+        found = _matching(mine, event) or _matching(items, event) or (mine if unnamed else [])
+        if len(found) == 1:
+            return found[0]
+        # « Rien n'a été fait » first: told « Lequel ? » alone, the model answered « C'est fait »
+        events = map(_format_event, found or items)
+        listed = ", ".join(f"{e['title']} ({e.get('heure') or e['start']})" for e in events)
+        which = f"« {event} » le {_format_date_fr(day)}"
+        if found:
+            return _error(f"Rien n'a été fait : plusieurs événements {which} : {listed}")
+        return _error(f"Rien n'a été fait : aucun événement {which}. Ce jour-là : {listed or 'aucun'}")
+
 
 # Words that name no event: « Déjeuner avec Marc » is not « Déjeuner avec Clémence » for its « avec »
-_FILLER = {"avec", "chez", "pour", "au", "aux", "et", "en", "a", "rendez", "vous", "rdv"}
+_FILLER = {"avec", "chez", "pour", "au", "aux", "et", "en", "a", "rendez", "vous", "rdv", "ce", "cet", "evenement"}
 
 
 def _title_words(text: str) -> set[str]:
@@ -357,42 +394,71 @@ def _matching(items: list[dict], event: str) -> list[dict]:
 
 
 def _format_event(item: dict) -> dict:
-    """Format a Google Calendar event item for the LLM."""
+    """Format a Google Calendar event item for the LLM. Its hours as « de 10:55 à 15:15 »: of a flight's `start`
+    and `end`, the answer to « on arrive à quelle heure ? » was its start (2026-12-14, AD-133)."""
     start = item.get("start", {})
     end = item.get("end", {})
+    result = {"title": item.get("summary", "(sans titre)")}
 
     if "dateTime" in start:
         start_dt = datetime.fromisoformat(start["dateTime"])
-        start_str = start_dt.strftime("%H:%M")
-        date_str = start_dt.strftime("%Y-%m-%d")
+        result["date"] = start_dt.strftime("%Y-%m-%d")
+        result["heure"] = start_dt.strftime("%H:%M")
+        if "dateTime" in end:
+            end_dt = datetime.fromisoformat(end["dateTime"])
+            # With its date when it ends another day
+            ends = "%H:%M" if end_dt.date() == start_dt.date() else "%Y-%m-%d %H:%M"
+            result["heure"] = f"de {result['heure']} à {end_dt.strftime(ends)}"
     else:
-        start_str = "toute la journée"
-        date_str = start.get("date", "")
+        result["date"] = start.get("date", "")
+        result["start"] = "toute la journée"
+        # The end, when it is another day: the Toussaint holidays came out as one day. All-day events end the day
+        # after their last day
+        if end.get("date"):
+            last_day = (datetime.strptime(end["date"], "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+            if last_day != result["date"]:
+                result["end"] = last_day
 
-    # The end, with its date when it is another day: the Toussaint holidays came out as one day
-    if "dateTime" in end:
-        end_dt = datetime.fromisoformat(end["dateTime"])
-        end_str = end_dt.strftime("%H:%M")
-        if end_dt.strftime("%Y-%m-%d") != date_str:
-            end_str = end_dt.strftime("%Y-%m-%d %H:%M")
-    elif end.get("date"):
-        # All-day events end the day after their last day
-        last_day = (datetime.strptime(end["date"], "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
-        end_str = last_day if last_day != date_str else ""
-    else:
-        end_str = ""
-
-    result = {
-        "title": item.get("summary", "(sans titre)"),
-        "date": date_str,
-        "start": start_str,
-    }
-    if end_str:
-        result["end"] = end_str
     if item.get("location"):
         result["location"] = item["location"]
-
     return result
+
+
+# A request for something in the calendar, by a word of it: « ajoute », « note », « mets », « rappelle-moi »…
+_ASKS_EVENT = re.compile(
+    r"\b(?:r?ajout\w*|note[sz]?|noter|mets|met|mettre|mettez|inscri\w*|cree\w*|rappel\w*|programme\w*|planifi\w*"
+    r"|prevoi\w*|cale[sz]?|caler|bloque\w*|reserve\w*|enregistre\w*|marque\w*|agenda|calendrier|souvien\w*"
+    r"|retien\w*|oublie\w*|evenement)\b"
+)
+# A reply that offers it: « Voulez-vous que je l'ajoute à l'agenda ? »
+_OFFERS_EVENT = re.compile(r"\b(?:agenda|r?ajout|note|inscri|rappel)[^.!?]*\?")
+EVENT_WRITES = {"create_event", "update_event", "delete_event"}
+
+
+def asks_event(said: str, before: list[dict]) -> bool:
+    """Whether a request asks for a new event: by its words, or because the exchange before it (`before`, its
+    messages) made, changed or offered one (« et un dîner à 20h », « oui »). A remark does not: one heard as « on
+    est marries à 15h15 » made an event named « Mariage » (2026-12-14, AD-133)."""
+    if _ASKS_EVENT.search(fold(said)):
+        return True
+    wrote = any(
+        call["function"]["name"] in EVENT_WRITES for message in before for call in message.get("tool_calls") or ()
+    )
+    replies = [message.get("content") or "" for message in before if message["role"] == "assistant"]
+    return wrote or bool(replies and _OFFERS_EVENT.search(fold(replies[-1])))
+
+
+_DAY_SAID = re.compile(rf"\b({'|'.join(DAYS)}) (?:(\d{{1,2}})(?:er)?|premier)\b(?! ?h)")  # not « samedi 15 h »
+
+
+def _weekday_slip(said: str, day: datetime) -> str | None:
+    """What to say back when the request gives the date asked another weekday than its own (« le samedi 1er
+    janvier », a Friday): the answer repeated the request's (2026-12-14, AD-133)."""
+    for weekday, number in _DAY_SAID.findall(fold(said)):
+        if int(number or 1) == day.day and weekday != (real := DAYS[day.weekday()]):
+            date = f"{'1er' if day.day == 1 else day.day} {day.strftime('%B %Y')}"
+            return f"Le {date} est un {real}, pas un {weekday} : dis-le dans ta réponse"
+    return None
 
 
 def _format_date_fr(dt: datetime) -> str:

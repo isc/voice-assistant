@@ -753,8 +753,29 @@ class TestActionClaimDetection(unittest.TestCase):
             "Je passe la musique sur la Sonos.",
             "J'ai transféré le son sur la Google Home.",
             "J'envoie la musique sur la Sonos.",
+            # The calendar's: nothing deleted, nothing added (2026-12-14, AD-133)
+            "Désolé, je n'ai pas pu le supprimer directement. Je vais essayer de le retirer de votre agenda tout de suite.",
+            "Je vais le supprimer de l'agenda.",
+            "Je supprime cet événement.",
+            "J'ai retiré le mariage de votre agenda.",
+            "C'est noté, j'ajoute le rendez-vous chez le dentiste à ton agenda pour mardi à 10h.",
+            "C'est noté, je l'ajoute à votre agenda pour 15h15.",
+            "J'ouvre le volet.",
         ]:
             self.assertTrue(claims_completed_action(text), text)
+
+    def test_promises(self):
+        """What a reply says it is about to do: nothing follows a reply (AD-133)."""
+        from llm import promises_action, without_promises
+
+        promise = "Je vais essayer de le retirer de votre agenda tout de suite."
+        for text in (promise, "Je vais le rouvrir.", "Je réessaie.", "Je vais vérifier son état."):
+            self.assertTrue(promises_action(text), text)
+        for text in ("J'ai supprimé l'événement.", "C'est fait.", "Veux-tu que je vais essayer de le supprimer ?", ""):
+            self.assertFalse(promises_action(text), text)
+        sorry = "Désolé, je n'ai pas pu le supprimer directement."
+        self.assertEqual(without_promises(f"{sorry} {promise}"), sorry)
+        self.assertEqual(without_promises(promise), "")
 
     def test_does_not_flag_refusals_or_forecasts(self):
         for text in [
@@ -3548,10 +3569,16 @@ class TestCalendarFormatEvent(unittest.TestCase):
             "end": {"dateTime": "2026-03-25T15:30:00+01:00"},
         }
         result = _format_event(item)
-        self.assertEqual(result["title"], "Dentiste")
-        self.assertEqual(result["start"], "14:30")
-        self.assertEqual(result["end"], "15:30")
-        self.assertEqual(result["date"], "2026-03-25")
+        self.assertEqual(result, {"title": "Dentiste", "date": "2026-03-25", "heure": "de 14:30 à 15:30"})
+
+    def test_its_hours_in_one_piece(self):
+        """« start » and « end » apart, a flight's start was said as when it arrives (2026-12-14, AD-133)."""
+        from calendar_client import _format_event
+
+        flight = {"summary": "Vol", "start": {"dateTime": "2027-01-01T22:55:00+01:00"},
+                  "end": {"dateTime": "2027-01-02T06:15:00+01:00"}}  # fmt: skip
+        self.assertEqual(_format_event(flight)["heure"], "de 22:55 à 2027-01-02 06:15")
+        self.assertEqual(_format_event({**flight, "end": {}})["heure"], "22:55")
 
     def test_all_day_event(self):
         from calendar_client import _format_event
@@ -3682,6 +3709,31 @@ class TestCalendarEvents(unittest.IsolatedAsyncioTestCase):
         client._patch_event = lambda id_, body: self.patched.append((id_, body)) or {
             **next(i for i in self.items if i["id"] == id_), **body}  # fmt: skip
         client._insert_event = lambda body: {**body, "id": "new"}
+        self.deleted = []
+        client._delete_event = self.deleted.append
+
+    async def test_deleted_when_the_words_name_one(self):
+        """« Oui supprime cet événement » had no tool: update_event, « Rien à modifier », and a promise (AD-133)."""
+        data = json.loads(await self.client.delete_event("le dîner avec Paul", "2026-10-20"))
+        self.assertEqual((self.deleted, data["status"], data["title"]), (["b"], "deleted", "Dîner avec Paul"))
+        data = json.loads(await self.client.update_event("Dîner avec Paul", "2026-10-20"))
+        self.assertIn("delete_event", data["error"])
+
+    async def test_none_deleted_when_they_name_several_or_none(self):
+        self.items.append({**self.items[1], "id": "c", "summary": "Dîner avec Paul et Marc"})
+        for named, error in (("dîner", "plusieurs événements"), ("Cours de piano", "aucun événement"), ("", "aucun")):
+            data = json.loads(await self.client.delete_event(named, "2026-10-20"))
+            self.assertIn(error, data["error"], named)
+            self.assertTrue(data["error"].startswith("Rien n'a été fait"))
+        self.assertIn("Date invalide", json.loads(await self.client.delete_event("dîner", "demain"))["error"])
+        self.assertEqual(self.deleted, [])
+
+    async def test_cet_evenement_is_the_one_this_conversation_made(self):
+        made = []
+        await self.client.create_event("Mariage", "2026-10-20 15:15", made=made)
+        self.items.append({**self.items[0], "id": "new", "summary": "Mariage"})
+        await self.client.delete_event("cet événement", "2026-10-20", made=made)
+        self.assertEqual((self.deleted, made), (["new"], []))
 
     async def test_its_place_set_where_it_is(self):
         data = json.loads(await self.client.update_event("le déjeuner avec Clémence", "2026-10-20", location="Ici"))
@@ -3698,7 +3750,7 @@ class TestCalendarEvents(unittest.IsolatedAsyncioTestCase):
         """« Dîner avec Paul » shares « avec » with « Déjeuner avec Clémence »: not enough to be it."""
         data = json.loads(await self.client.update_event("Déjeuner avec Marc", "2026-10-20", location="Ici"))
         self.assertTrue(data["error"].startswith("Rien n'a été fait : aucun événement"))
-        self.assertIn("Dîner avec Paul (20:00)", data["error"])
+        self.assertIn("Dîner avec Paul (de 20:00 à 22:00)", data["error"])
         self.assertEqual(self.patched, [])
 
     async def test_the_one_this_conversation_made(self):
@@ -3727,6 +3779,58 @@ class TestCalendarEvents(unittest.IsolatedAsyncioTestCase):
     async def test_nothing_to_change(self):
         data = json.loads(await self.client.update_event("Dîner avec Paul", "2026-10-20"))
         self.assertIn("Rien à modifier", data["error"])
+
+    def test_a_date_given_another_weekday_is_said_back(self):
+        """« le samedi 1er janvier », a Friday: the answer said « samedi » (2026-12-14, AD-133)."""
+        from calendar_client import _weekday_slip
+
+        day = datetime(2027, 1, 1)
+        for said in ("On arrive à quelle heure le samedi 1er janvier à Paris ?", "le samedi premier", "Samedi 1 janvier"):
+            self.assertEqual(_weekday_slip(said, day), "Le 1er janvier 2027 est un vendredi, pas un samedi : dis-le dans ta réponse")
+        for said in ("le vendredi 1er janvier", "le 1er janvier", "samedi prochain", "le samedi 2 janvier", ""):
+            self.assertIsNone(_weekday_slip(said, day), said)
+
+    async def test_a_query_says_the_slip(self):
+        data = json.loads(await self.client.query_events("2027-01-01", said="le samedi 1er janvier"))
+        self.assertIn("est un vendredi, pas un samedi", data["note"])
+        self.assertNotIn("note", json.loads(await self.client.query_events("2027-01-01")))
+
+    def test_a_remark_asks_for_no_event(self):
+        from calendar_client import asks_event
+
+        for said in (
+            "Ajoute un déjeuner avec Paul demain à 13h", "Note qu'on a rendez-vous chez le dentiste mardi à 10h",
+            "Mets le spectacle de danse samedi à 15h", "Rappelle-moi demain à 10h que la tour Eiffel fait 330 mètres",
+            "Tu peux rajouter le dentiste mardi ?", "Le dentiste mardi à 10h dans l'agenda", "N'oublie pas le dentiste mardi",
+        ):  # fmt: skip
+            self.assertTrue(asks_event(said, []), said)
+        remarks = ("On est marries à 15h15.", "Donc on rentre le vendredi.", "Ah oui, on a le dentiste mardi à 10h.", "Oui.")
+        for said in remarks:
+            self.assertFalse(asks_event(said, []), said)
+
+        def exchange(reply, *calls):
+            made = [{"function": {"name": name, "arguments": "{}"}} for name in calls]
+            return [{"role": "user", "content": "…"}, {"role": "assistant", "content": "", "tool_calls": made},
+                    {"role": "assistant", "content": reply}]  # fmt: skip
+
+        # « et un dîner à 20h » after an event made, « oui » to the offer; not after the calendar read
+        self.assertTrue(asks_event("Et un dîner à 20h.", exchange("C'est fait.", "create_event")))
+        self.assertTrue(asks_event("Oui.", exchange("C'est noté. Veux-tu que je l'ajoute à ton agenda ?")))
+        self.assertFalse(asks_event("On est marries à 15h15.", exchange("Vous arrivez à 15h15.", "query_calendar")))
+
+    async def test_an_event_nobody_asked_for_is_refused(self):
+        """A remark heard as « on est marries à 15h15 » made an event named « Mariage » (2026-12-14, AD-133)."""
+        server = make_server()
+        server.calendar_client, server.ha_client = MagicMock(), None
+        server.calendar_client.create_event = AsyncMock(return_value="{}")
+        server.new_request("phone42")
+        args = {"title": "Mariage", "start_datetime": "2027-01-01 15:15"}
+        server._event_asked = False
+        self.assertTrue((await server.execute_function("create_event", args)).startswith("Rien n'a été fait"))
+        server.calendar_client.create_event.assert_not_awaited()
+        server._event_asked = True
+        await server.execute_function("create_event", args)
+        server.calendar_client.create_event.assert_awaited_once()
 
     async def test_the_place_said_kept_as_its_address(self):
         server = make_server()
@@ -4142,12 +4246,51 @@ class TestLLMLoop(unittest.IsolatedAsyncioTestCase):
             self.replies = [
                 {"role": "assistant", "content": "", "tool_calls": [call(1), call(2)]},
                 {"role": "assistant", "content": "", "tool_calls": [call(3)]},
-                {"role": "assistant", "content": "C'est fait."},
+                {"role": "assistant", "content": "D'accord."},
             ]
             self.server.execute_function.reset_mock()
             self.server.new_request()
             await self.ask(text="supprime les rappels")
             self.assertEqual(self.server.execute_function.await_count, runs, name)
+
+    async def test_a_promise_after_a_call_that_failed_is_challenged(self):
+        """update_event had nothing to change, and the reply was « je vais essayer de le retirer de votre agenda
+        tout de suite »: the turn ended there (2026-12-14, AD-133). Challenged once, while a round of calls is
+        left for what it gets; a promise that comes back, or made after the last round, is left out of the reply."""
+        self.server.execute_function = AsyncMock(return_value="Erreur: la météo ne répond pas")
+        promise = {"role": "assistant", "content": "Désolé, ça n'a pas marché. Je vais réessayer tout de suite."}
+
+        def call(n):
+            return {"id": f"c{n}", "function": {"name": "get_weather", "arguments": json.dumps({"location": f"Ville {n}"})}}
+
+        rounds = [{"role": "assistant", "content": "", "tool_calls": [call(n)]} for n in range(3)]
+        self.replies = [*rounds[:2], promise, rounds[2], {"role": "assistant", "content": "La météo ne répond pas."}]
+        self.assertEqual(await self.ask(), "La météo ne répond pas.")
+        told = [m["content"] for m in self.completion.await_args.args[3] if m["role"] == "system"]
+        self.assertIn("rien de plus ne sera fait", told[-1])
+        self.assertEqual(self.server.execute_function.await_count, 3)  # the call the challenge got ran
+        for replies in ([rounds[0], promise, promise], [*rounds, promise]):
+            self.replies = replies
+            self.assertEqual(await self.ask(), "Désolé, ça n'a pas marché.")
+            self.assertEqual(self.completion.await_count, len(replies))
+        # A call that worked: what the reply says is to come is the model's own way of saying it is done
+        self.server.execute_function = AsyncMock(return_value="Il fait 18 degrés")
+        self.replies = [rounds[0], promise]
+        self.assertEqual(await self.ask(), promise["content"])
+
+    async def test_a_change_claimed_after_reads_alone_is_challenged(self):
+        """The calendar read, two lessons found, « c'est fait, j'ai annulé les deux cours », none deleted (AD-133)."""
+        read = self.replies[0]
+        claim = {"role": "assistant", "content": "C'est fait, j'ai annulé les deux cours de piano."}
+        self.replies = [read, claim, {"role": "assistant", "content": "Lequel des deux ?"}]
+        self.assertEqual(await self.ask(text="annule le cours de piano"), "Lequel des deux ?")
+        self.assertIn("que lire", self.completion.await_args_list[-1].args[3][-1]["content"])
+        self.replies = [read, claim, claim]
+        self.assertEqual(await self.ask(text="annule le cours de piano"), "Désolé, je n'ai pas réussi à faire ça.")
+        # What a read backs: its answer, a check
+        for said in ("Voilà, il fait 18 degrés.", "J'ai vérifié, il fait 18 degrés."):
+            self.replies = [read, {"role": "assistant", "content": said}]
+            self.assertEqual(await self.ask(), said)
 
     async def test_history_keeps_the_calls(self):
         """With only « request → C'est fait », gemma answered repeats from history, calling nothing."""

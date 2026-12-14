@@ -48,7 +48,7 @@ ACTIONS = {
     "turn_on", "turn_off", "open_cover", "close_cover", "set_cover_position", "set_heating", "lock", "unlock",
     "arm_alarm", "disarm_alarm", "vacuum", "open_building_door",
     "play_radio", "play_music", "move_media", "music_control", "change_volume", "set_volume", "stop_media",
-    "set_timer", "set_alarm", "cancel_timer", "create_event", "update_event", "show_image", "show_photos", "slideshow",
+    "set_timer", "set_alarm", "cancel_timer", "create_event", "update_event", "delete_event", "show_image", "show_photos", "slideshow",
 }  # fmt: skip
 ENGLISH = re.compile(r"\b(the|you|i'm|i am|sorry|what|are|doing|have|nothing)\b", re.I)
 
@@ -203,6 +203,18 @@ CASES = [
     ("AD-072 move the dentist", "paris", [
         ("Ajoute un rendez-vous chez le dentiste demain à 10h", has("create_event")),
         ("en fait c'est à 11h", instead("update_event", "create_event")),
+    ]),
+    # The calendar's conversation of 2026-12-14 (AD-133), here on the live server, where the homes' requests
+    # alternate: an arrival is the calendar's, not the weather's; a remark makes no event, the server refusing the
+    # call in a dry run too; an event is deleted by its own tool, not renamed « Annulé »
+    ("AD-133 the arrival, then a remark", "paris", [
+        ("On arrive à quelle heure le samedi 1er janvier à Paris ?", has("query_calendar")),
+        ("On est marries à 15h15.", lambda d: (
+            not any(tc.get("result") == "OK" for tc in calls(d, "create_event")), "no event made")),
+    ]),
+    ("AD-133 delete the dentist", "paris", [
+        ("Ajoute un rendez-vous chez le dentiste demain à 10h", has("create_event")),
+        ("Finalement, supprime-le", instead("delete_event", "update_event")),
     ]),
     ("AD-075 the setpoint, three turns", "paris", [
         ("Il fait quelle température dans la maison à Chara là ?", reads_charras),

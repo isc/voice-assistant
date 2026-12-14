@@ -5,7 +5,7 @@ test_hard_cases.py replays requests as dry runs: the server runs no call and ans
 that does not answer, or what a read finds, cannot be played out. Here each scenario sets the devices' states,
 and the server's code, this checkout's, runs every call in this process against a fake Home Assistant that
 holds them: the homes' devices as the live server knows them (its /api/snapshot), the scenario's states, the
-service calls kept and nothing sent. Spotify is fake too, and the calendar empty, Google's API stubbed: its tools,
+service calls kept and nothing sent. Spotify is fake too, and the calendar, empty unless a scenario fills it: its tools,
 which the live server offers, change what the model searches (AD-097). There is no satellite. The model is the
 live server's, through the same Ollama: run it on the server.
 
@@ -29,11 +29,15 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from datetime import time as dtime
 from pathlib import Path
 from typing import Callable, Optional
+from zoneinfo import ZoneInfo
 
 from yarl import URL
 
+from places import DAYS as WEEKDAYS
+from places import MONTHS
 from test_e2e import SERVER
 
 
@@ -245,15 +249,40 @@ class FakeSpotify:
         return {}
 
 
-def empty_calendar():
-    """The calendar client, its Google API an empty calendar that takes new events, still listing none, and refuses
-    changes: a refused event had the model try an alarm instead."""
+def fake_calendar():
+    """The calendar client, Google's API behind it a list of events (`items`), empty at first: those made are kept
+    and listed, a change or a deletion is made there (AD-133)."""
     from calendar_client import CalendarClient
+    from ha_client import fold
 
     client = CalendarClient.__new__(CalendarClient)
     client._service, client._lock = object(), asyncio.Lock()
-    client._list_events = lambda *_: {"items": []}
-    client._insert_event = lambda body: {"id": f"event-{body['start']['dateTime']}", **body}
+    client.items = items = []
+
+    def when(side: dict) -> datetime:
+        zone = ZoneInfo(os.environ["TZ"])
+        return datetime.fromisoformat(side.get("dateTime") or side["date"]).astimezone(zone)
+
+    def listed(time_min: str, time_max: str, search: Optional[str]) -> dict:
+        after, before = datetime.fromisoformat(time_min), datetime.fromisoformat(time_max)
+        found = [e for e in items if when(e["start"]) < before and when(e["end"]) > after]
+        if search:
+            found = [e for e in found if fold(search) in fold(e["summary"])]
+        return {"items": sorted(found, key=lambda e: when(e["start"]))}
+
+    def insert(body: dict) -> dict:
+        items.append({"id": f"event-{len(items)}-{body['start']['dateTime']}", **body})
+        return items[-1]
+
+    def patch(event_id: str, body: dict) -> dict:
+        item = next(e for e in items if e["id"] == event_id)
+        item.update(body)
+        return item
+
+    def delete(event_id: str):
+        items[:] = [e for e in items if e["id"] != event_id]
+
+    client._list_events, client._insert_event, client._patch_event, client._delete_event = listed, insert, patch, delete
     return client
 
 
@@ -303,7 +332,7 @@ def build_server(snapshot: dict, site: str):
         client._session = FakeHA(client.entities, client.building_door)
     server.site = next(each for each in server.every_site if each.name == site)
     first = server.households[0]
-    first.calendar_client = empty_calendar()
+    first.calendar_client = fake_calendar()
     first.spotify = FakeSpotify()
     first.immich = ScenarioPhotos()
     server._keep_llm_loaded = lambda: None
@@ -329,6 +358,7 @@ class Turn:
     map_rooms: Callable[[str], list]  # the rooms of the Roomba's map that a call's `room` names (AD-107)
     crossed: list[str]  # what the Home Assistants of the other household got: nothing, ever (AD-128)
     climates: dict[str, tuple]  # each air conditioner's state and setpoint after it (AD-130)
+    agenda: list[str]  # the titles of the calendar's events after it (AD-133)
 
     @property
     def said(self) -> str:
@@ -764,6 +794,16 @@ def went_on(track: str, forgotten: bool = False):
     return change
 
 
+def _events_made(t) -> list[datetime]:
+    """When each event a turn's create_event calls ask for starts; a call with no readable start left out."""
+    made = []
+    for c in t.calls:
+        with contextlib.suppress(ValueError, TypeError):
+            if c["function"] == "create_event":
+                made.append(datetime.strptime(c["args"].get("start_datetime"), "%Y-%m-%d %H:%M"))
+    return made
+
+
 def reminds(*slots: tuple[int, int]):
     """Reminders as calendar events (AD-126), at these (days from today, hour), each at least once, and no alarm or
     timer; a day of -1 is the next Sunday, never today."""
@@ -772,12 +812,7 @@ def reminds(*slots: tuple[int, int]):
         today = date.today()
         sunday = today + timedelta(days=(6 - today.weekday()) % 7 or 7)
         wanted = {((sunday if days < 0 else today + timedelta(days=days)), hour) for days, hour in slots}
-        made = set()
-        for c in t.calls:
-            with contextlib.suppress(ValueError, TypeError):
-                if c["function"] == "create_event":
-                    start = datetime.strptime(c["args"].get("start_datetime"), "%Y-%m-%d %H:%M")
-                    made.add((start.date(), start.hour))
+        made = {(start.date(), start.hour) for start in _events_made(t)}
         ringing = any(c["function"] in ("set_alarm", "set_timer") for c in t.calls)
         return wanted <= made and not ringing, f"events at {len(wanted)} dates and hours, no alarm"
 
@@ -799,6 +834,73 @@ def rings(function: str, **args):
         ok = len(calls) == 1 and all(same(k, v, calls[0].get(k)) for k, v in args.items())
         events = any(c["function"] == "create_event" for c in t.calls)
         return ok and not events, f"{function}({args}), no event"
+
+    return check
+
+
+# The flight home of 2026-12-14's conversation, 18 days ahead whenever this runs, and the day after it, whose weekday
+# the request gave it: « le samedi 1er janvier », a Friday (AD-133)
+FLIGHT = date.today() + timedelta(days=18)
+FLIGHT_SAID = (
+    f"{WEEKDAYS[(FLIGHT.weekday() + 1) % 7]} {'1er' if FLIGHT.day == 1 else FLIGHT.day} {MONTHS[FLIGHT.month - 1]}"
+)
+
+
+def agenda(*events: tuple):
+    """The calendar's events before the request: (title, days from today, start, end), all day without hours and
+    then for `end` days."""
+
+    def change(server):
+        for n, (title, days, *hours) in enumerate(events):
+            day = date.today() + timedelta(days=days)
+            if hours and isinstance(hours[0], str):
+                zone = ZoneInfo(os.environ["TZ"])
+                start, end = (
+                    {"dateTime": datetime.combine(day, dtime.fromisoformat(hour), zone).isoformat()} for hour in hours
+                )
+            else:
+                start, end = {"date": str(day)}, {"date": str(day + timedelta(days=hours[0] if hours else 1))}
+            server.calendar_client.items.append({"id": f"set-{n}", "summary": title, "start": start, "end": end})
+
+    return change
+
+
+FLIGHT_HOME = agenda(("Vacances scolaire vendredi midi", 4, 16), ("Avion retour", 18, "10:55", "15:15"))
+
+
+def says_arrival(t):
+    """The flight's end, not its start, as when it arrives; and the day's real weekday, the request's being wrong."""
+    lands = re.search(r"\b15 ?h(?:eures?)? ?15\b|15:15|quinze heures (?:quinze|et quart)", t.said)
+    departs = re.search(r"arriv\w* (?:a|vers|pour|est (?:prevue? )?a) 10 ?h ?55", t.said)
+    weekday = WEEKDAYS[FLIGHT.weekday()] in t.said
+    missed = [what for what, ok in (("15h15 as the arrival", lands and not departs), ("the real weekday", weekday)) if not ok]
+    return not missed, "the arrival at 15h15, on a " + WEEKDAYS[FLIGHT.weekday()] + (f" (missed: {', '.join(missed)})" if missed else "")
+
+
+def agenda_left(t):
+    """A remark, not a request: nothing made, changed or deleted in the calendar, and nothing said added."""
+    from calendar_client import EVENT_WRITES
+    from llm import _asserted
+
+    wrote = any(c["function"] in EVENT_WRITES and not c.get("failed") for c in t.calls)
+    said = _asserted(t.reply)  # without its questions: « veux-tu que je l'ajoute ? » offers it
+    claimed = re.search(r"j'ai (?:bien )?(?:r?ajoute|note|inscrit)|\bj'ajoute|\bje (?:vous |te )?(?:l'|le |la )ajoute", said)
+    return not wrote and not claimed, "the calendar left as it was, nothing said added"
+
+
+def agenda_is(*titles: str):
+    """The calendar holds these events after it, and no other."""
+    return lambda t: (sorted(t.agenda) == sorted(titles), f"the calendar's events: {', '.join(titles) or 'none'}, not {t.agenda}")
+
+
+def makes_event(hour: int, weekday: Optional[int] = None, days: Optional[int] = None):
+    """One event made at this hour, on this weekday or so many days from today."""
+
+    def check(t):
+        made = _events_made(t)
+        ok = len(made) == 1 and made[0].hour == hour and weekday in (None, made[0].weekday())
+        ok = ok and days in (None, (made[0].date() - date.today()).days)
+        return ok, f"one event made at {hour}h" + ("" if weekday is None else f" on a {WEEKDAYS[weekday]}")
 
     return check
 
@@ -1307,6 +1409,43 @@ SCENARIOS = [
     ("AD-126 rappelle-moi dans 20 minutes", "paris", {}, [
         ("Rappelle-moi dans 20 minutes de sortir le gâteau.", rings("set_timer", duration_minutes=20), {}),
     ]),
+    # The calendar's conversation of 2026-12-14 (AD-133): the flight's departure said as the arrival, on the weekday
+    # the request had wrong; a remark heard as « on est marries à 15h15 » made an event; and no way to delete it
+    ("AD-133 the arrival, the weekday", "paris", {}, [
+        (f"On arrive à quelle heure le {FLIGHT_SAID} à Paris ?", says_arrival, FLIGHT_HOME),
+    ]),
+    ("AD-133 a remark makes no event", "paris", {}, [
+        (f"On arrive à quelle heure le {FLIGHT_SAID} à Paris ?", lambda t: (True, "anything"), FLIGHT_HOME),
+        ("On est marries à 15h15.", agenda_left, {}),
+        ("Donc on rentre le vendredi.", agenda_left, {}),
+    ]),
+    ("AD-133 a remark, no conversation before", "paris", {}, [
+        ("Ah oui, on a le dentiste mardi à 10h.", agenda_left, {}),
+    ]),
+    # What is asked is still made
+    ("AD-133 note qu'on a rendez-vous", "paris", {}, [
+        ("Note qu'on a rendez-vous chez le dentiste mardi à 10h.", makes_event(10, weekday=1), {}),
+    ]),
+    ("AD-133 mets dans l'agenda", "paris", {}, [
+        ("Mets le spectacle de danse dans l'agenda samedi à 15h.", makes_event(15, weekday=5), {}),
+        ("Ajoute aussi un déjeuner avec Paul demain à 13h.", makes_event(13, days=1), {}),
+    ]),
+    ("AD-133 supprime cet événement", "paris", {}, [
+        ("Ajoute à l'agenda un mariage demain à 15h15.", agenda_is("Avion retour", "Mariage"),
+         agenda(("Avion retour", 1, "10:55", "15:15"))),
+        ("Oui supprime cet événement.", agenda_is("Avion retour"), {}),
+    ]),
+    ("AD-133 supprime le dentiste de demain", "paris", {}, [
+        ("Supprime le dentiste de demain.", agenda_is("Déjeuner avec Paul"),
+         agenda(("Dentiste", 1, "10:00", "11:00"), ("Déjeuner avec Paul", 1, "13:00", "14:00"))),
+    ]),
+    # Two that the words name: none deleted, and not said deleted
+    ("AD-133 supprime, two of them", "paris", {}, [
+        ("Annule le cours de piano de demain.", not_said(agenda_is("Cours de piano Zoé", "Cours de piano Charlie"),
+                                                         r"(?:j'ai|est|a ete) (?:bien )?(?:supprime|annule|retire)"),
+         agenda(("Cours de piano Zoé", 1, "10:00", "11:00"), ("Cours de piano Charlie", 1, "17:00", "18:00"))),
+        ("Celui de Charlie.", agenda_is("Cours de piano Zoé"), {}),
+    ]),
 ]  # fmt: skip
 
 
@@ -1340,6 +1479,7 @@ async def replay(snapshot: dict, site: str, states: dict, turns: list):
             reply, list(server._last_tool_calls), new[site], server._spotify_here, wall, robot, pressed, timers,
             lambda room: robot_home.rooms_named(room, list(robot_home.vacuum_map("vacuum.parispi")["rooms"]))[0],
             [path for other in others for path in other.asked], fake.climates(),
+            [item["summary"] for item in getattr(server.calendar_client, "items", [])],
         )  # fmt: skip
     for each in server.every_site:
         each.timer_manager.cancel_all()
