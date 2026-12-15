@@ -3,6 +3,8 @@
 import asyncio
 import contextlib
 import logging
+import math
+import re
 import time
 import uuid
 from dataclasses import dataclass, field, fields
@@ -35,6 +37,8 @@ class Timer:
     target_time: str | None = None  # "HH:MM" for alarms
     client: str | None = None  # the web app's browser that set it, told when it rings (AD-070)
     satellite: bool = True  # shown and rung by its site's satellite: not when set from a phone away (AD-070)
+    # A deferred action's calls and the request they came from, run when it is due instead of ringing (AD-135)
+    action: dict | None = None
     task: asyncio.Task | None = field(default=None, repr=False)
 
     @property
@@ -66,13 +70,13 @@ class TimerManager:
         on_event: TimerCallback,
         client: str | None = None,
         satellite: bool = True,
-        **alarm,
+        **kind,
     ) -> Timer:
-        """Create and start a new timer (an alarm's `is_alarm` and `target_time` with it). Fires STARTED event
-        immediately."""
+        """Create and start a new timer (an alarm's `is_alarm` and `target_time`, a deferred action's `action` with
+        it). Fires STARTED event immediately."""
         fire_at = time.time() + total_seconds
         owners = {"client": client, "satellite": satellite}
-        timer = Timer(uuid.uuid4().hex[:8], name, total_seconds, fire_at, **owners, **alarm)
+        timer = Timer(uuid.uuid4().hex[:8], name, total_seconds, fire_at, **owners, **kind)
         logger.info(f"Timer started: id={timer.id} name={name} duration={total_seconds}s")
         return self.arm(timer, on_event)
 
@@ -93,13 +97,7 @@ class TimerManager:
     ) -> Timer:
         """Create a timer that fires at a specific time (HH:MM). Wraps to next day if past."""
         hour, minute = parse_time(time_str)
-        now = datetime.now()
-        target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if target <= now:
-            target += timedelta(days=1)
-        # From the target's own timestamp: subtracting naive datetimes counts wall-clock hours, and
-        # « réveille-moi à 7h » said on 24 October at 23:00 rang at 6:00 (the clocks go back)
-        total_seconds = int(target.timestamp() - time.time())
+        total_seconds = _seconds_to(hour, minute)
         target_time_str = f"{hour:02d}:{minute:02d}"
         logger.info(f"Alarm for {target_time_str} -> {total_seconds}s from now")
         alarm = {"is_alarm": True, "target_time": target_time_str}
@@ -174,6 +172,36 @@ class TimerManager:
             logger.error(f"Timer error: {e}")
 
 
+def _seconds_to(hour: int, minute: int) -> int:
+    """Seconds to the next time it is hour:minute, tomorrow if it is past today."""
+    now = datetime.now()
+    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if target <= now:
+        target += timedelta(days=1)
+    # From the target's own timestamp: subtracting naive datetimes counts wall-clock hours, and
+    # « réveille-moi à 7h » said on 24 October at 23:00 rang at 6:00 (the clocks go back)
+    return math.ceil(target.timestamp() - time.time())  # at it, not a second before: an action said due at 18:59
+
+
+_IN = re.compile(r"(?:dans\s+)?(?:(\d+(?:[.,]\d+)?)\s*h(?:eures?)?)?\s*(?:(\d+)\s*(?:mn|min(?:ute)?s?)?)?")
+
+
+def seconds_until(later: str) -> int:
+    """When a deferred action is due, as the model writes it (AD-135): « dans 10 min », « dans 1 h 30 »; « à 19:00 »,
+    « 7h », the next time it is that hour. A bare number is minutes. ValueError if it says none of these, or more than a
+    day. The model writes « dans une demi-heure » as « dans 30 minutes »; « une heure » is read too."""
+    said = re.sub(r"\bune?\b", "1", fold(str(later)).strip())
+    if not said.startswith("dans") and re.fullmatch(r"(?:a\s*)?\d{1,2}\s*[h:]\s*(?:\d{2})?", said):
+        return _seconds_to(*parse_time(said.removeprefix("a").replace(" ", "")))
+    match = _IN.fullmatch(said)
+    if not match or not any(match.groups()):
+        raise ValueError(f"Cannot tell when: {later}")
+    seconds = round(float((match[1] or "0").replace(",", ".")) * 3600) + int(match[2] or 0) * 60
+    if not 0 < seconds <= 24 * 3600:
+        raise ValueError(f"Not within a day: {later}")
+    return seconds
+
+
 def _same_name(a: str, b: str) -> bool:
     """Two timer names alike, the one said plural or not, accents or not: « les rappels » are the timers « Rappel »."""
 
@@ -209,6 +237,11 @@ def _format_remaining(seconds: int) -> str:
     return f"{seconds}s"
 
 
+def due_at(timer: Timer) -> str:
+    """The time it is due, HH:MM."""
+    return datetime.fromtimestamp(timer.fire_at).strftime("%H:%M")
+
+
 def format_timers_for_prompt(timers: list[Timer]) -> str:
     """Format active timers for inclusion in the LLM system prompt."""
     if not timers:
@@ -216,7 +249,9 @@ def format_timers_for_prompt(timers: list[Timer]) -> str:
     parts = []
     for t in timers:
         remaining = _format_remaining(t.seconds_left)
-        if t.is_alarm and t.target_time:
+        if t.action:
+            parts.append(f"action « {t.name} » prévue à {due_at(t)} ({remaining} restantes)")
+        elif t.is_alarm and t.target_time:
             label = f'"{t.name}" ' if t.name else ""
             parts.append(f"alarme {label}pour {t.target_time} ({remaining} restantes)")
         else:

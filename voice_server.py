@@ -77,7 +77,7 @@ from push import Push
 from recordings import RECORDINGS_DAYS, Recordings
 from sites import Conversation, Household, Site, Voice, load_households, site_at_address
 from spotify import CONTROLS, Spotify, SpotifyError, SpotifyNotConnected, SpotifySearchError
-from timer import Timer, saved
+from timer import Timer, due_at, saved, seconds_until
 from vad import MAX_SECONDS, WAIT_FOR_FOLLOW_UP, WAIT_FOR_SPEECH, SpeechEnd, Transcribed, quiet_speech
 from web_ui import write_private
 
@@ -343,6 +343,15 @@ _REDOABLE = {
 }  # fmt: skip
 
 
+# What may be done later (AD-135): actions a shortcut runs, as each verb names it; never an unlock nor a disarm
+_DEFERRABLE = {
+    "turn_on": "allumer", "turn_off": "éteindre", "open_cover": "ouvrir", "close_cover": "fermer",
+    "set_temperature": "régler", "set_heating": "régler", "stop_media": "arrêter le son",
+}  # fmt: skip
+# What a deferred action keeps of its request: run when due, its call finds the devices it found then (AD-135)
+_KEPT = ("said", "whole_house", "every_room", "climate_before", "heating_on", "cover_all_the_way", "test")
+
+
 # create_event for a remark (« on est marries à 15h15 »): refused, and the question left to the model (AD-133)
 _NO_EVENT_ASKED = (
     "Rien n'a été fait : la demande ne dit pas d'ajouter un événement à l'agenda. Réponds à ce qui est dit ; "
@@ -359,7 +368,8 @@ _EACH_CALL_ACTS = {"cancel_timer"}
 
 def _redoable(function_name, arguments) -> bool:
     asks_current = function_name == "music_control" and arguments.get("action") == "current"
-    return function_name in _REDOABLE and not asks_current  # « qu'est-ce qui passe ? » is a read
+    # « qu'est-ce qui passe ? » is a read; an action for later, a button would set again for another hour (AD-135)
+    return function_name in _REDOABLE and not asks_current and "later" not in arguments
 
 
 def _near(value, wanted, tolerance: float = 1, scale: float = 1) -> bool:
@@ -488,6 +498,8 @@ def _describe_timers(timers) -> str:
 
 
 def _describe_timer(timer) -> str:
+    if timer.action:
+        return f"l'action « {timer.name} » de {due_at(timer)}"
     if timer.is_alarm and timer.target_time:
         named = f' "{timer.name}"' if timer.name else ""
         return f"l'alarme{named} de {_alarm_day(timer)} à {timer.target_time}"
@@ -1732,6 +1744,9 @@ class VoiceAssistantServer:
             self.conversation.last_time = 0
             return "Conversation terminée"
 
+        if function_name in _DEFERRABLE and arguments.get("later"):
+            return await self._defer(function_name, arguments)
+
         # Timers — standalone, doesn't need HA
         if function_name == "set_timer":
             # A string ("5" * 60 is a 60-digit number), or nothing at all
@@ -2749,6 +2764,51 @@ class VoiceAssistantServer:
         )
         return {"on_event": partial(self._handle_timer_event, self.site), "client": self._client, "satellite": not away}
 
+    async def _defer(self, function_name: str, arguments: dict) -> str:
+        """An action for later (AD-135): what it acts on found now, its call kept in a timer, which runs it when due
+        instead of ringing. « Éteins la clim dans 10 minutes » was a timer that only rang, the model saying it would
+        turn the air conditioner off (2026-12-14)."""
+        try:
+            seconds = seconds_until(arguments["later"])
+        except ValueError:
+            return "Rien n'a été fait : quand, plus tard ? Dans combien de minutes, ou à quelle heure ?"
+        call = {"function": function_name, "args": {key: value for key, value in arguments.items() if key != "later"}}
+        if refused := self._refused(function_name, call["args"]):
+            return refused
+        if not (what := self._deferred_name(function_name, call["args"])):
+            return f"Rien n'a été fait : « {arguments.get('entity')} » non trouvé"
+        request = _current_request.get()
+        action = {"call": call, "request": {name: getattr(request, name) for name in _KEPT}}
+        timer = self.timer_manager.start_timer(seconds, what, **await self._timer_owners(), action=action)
+        when = f"{_alarm_day(timer)} à {due_at(timer)}, dans {_format_duration(seconds)}"
+        return f"Prévu pour {when} : {what}. Rien n'est fait d'ici là."
+
+    def _deferred_name(self, function_name: str, arguments: dict) -> Optional[str]:
+        """What a deferred action does, as the app and the context message show it: « éteindre Clim combles ». None
+        for a device tool that reaches no device."""
+        if function_name in self._DEVICE_DOMAINS:
+            if not (devices := self._devices_reached(function_name, arguments)):
+                return None
+            names = [self.ha_client.display_name(device) for device in devices]
+            target = ", ".join(names[:3]) + (f" et {len(names) - 3} autres" if len(names) > 3 else "")
+        else:
+            target = _said_in(arguments, "room").get("room", "")
+        setting = ", ".join(str(arguments[key]) for key in ("temperature", "mode") if key in arguments)
+        return f"{_DEFERRABLE[function_name]} {target}{f' ({setting})' if setting else ''}".strip()
+
+    async def _run_deferred(self, site: Site, timer: Timer) -> None:
+        """A deferred action due: its call run at its home, as its request found its devices, logged as the browser's
+        request that set it, its result pushed there (AD-135)."""
+        with self._serving(site):
+            _current_request.set(_Request(client=timer.client, **timer.action["request"]))
+            tc_entry = dict(timer.action["call"])
+            logger.info(f"Deferred action due: {timer.name}")
+            result = await self._run_call(tc_entry)
+            reply = self._log_app_action("later", f"Prévu à {due_at(timer)} : {timer.name}", [tc_entry], [result])
+            if timer.client:
+                message = {"title": f"Prévu à {due_at(timer)}", "body": reply["response"] or timer.name, "tag": timer.id}
+                await site.household.push.send(timer.client, message)
+
     def _keep_timers(self, household: Household) -> None:
         """Timers survive a restart: saved at each change, armed again at start (AD-127), each household's in its own
         `timers.json`."""
@@ -2803,7 +2863,12 @@ class VoiceAssistantServer:
 
     async def _handle_timer_event(self, site: Site, event_type, timer):
         """Forward timer events to the satellite of the site the timer was set at, unless it is a phone's
-        alone. On FINISHED, announce it there, and push it to the browser that set it (AD-070)."""
+        alone. On FINISHED, announce it there, and push it to the browser that set it (AD-070). A deferred action
+        neither shows nor rings: when due, it runs (AD-135)."""
+        if timer.action:
+            if event_type == VoiceAssistantTimerEventType.VOICE_ASSISTANT_TIMER_FINISHED:
+                await self._run_deferred(site, timer)
+            return
         api = self.devices.get(site.name) if timer.satellite else None
         finished = event_type == VoiceAssistantTimerEventType.VOICE_ASSISTANT_TIMER_FINISHED
         if finished:

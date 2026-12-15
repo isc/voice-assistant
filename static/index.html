@@ -381,6 +381,7 @@ const SOURCES = {
   web: ['keys', 'Écrit'],
   shortcut: ['redo', 'Raccourci'],
   confirm: ['unlock', 'Confirmation'],
+  later: ['timer', 'Prévu'],  // a deferred action, run when due (AD-135)
   test: ['tool', 'Essai'],  // from the server's machine: a development session's (AD-100)
 };
 // Each tool as a verb, an icon, and what of its arguments names the target
@@ -1310,7 +1311,8 @@ function renderLive() {
     const left = t.end - now;
     const name = timerName(t);
     const bell = t.mine && canAskPush() ? `<button data-push aria-label="Sonner aussi l'application fermée">${icon('bell')}</button>` : '';
-    return `<div class="card${left <= 0 ? ' done' : ''}">${icon(t.alarm ? 'alarm' : 'timer', 'ic')}
+    const ic = t.action ? toolOf(t.action)[1] : t.alarm ? 'alarm' : 'timer';
+    return `<div class="card${left <= 0 ? ' done' : ''}">${icon(ic, 'ic')}
       <div class="what"><b>${esc(name)}</b><small class="count" data-end="${t.end}">${countdown(left)}</small></div>
       ${bell}<button data-cancel="${esc(t.id)}" aria-label="Annuler ${esc(name)}">${icon('x')}</button></div>`;
   }).join('');
@@ -1334,7 +1336,8 @@ setInterval(() => {
   // This phone's, reached 0 just now, not while the app was hidden: its push told of it then
   for (const t of live.timers) {
     const left = t.end - Date.now();
-    if (!t.mine || left > 0 || left <= -5000 || rung.has(t.id)) continue;
+    // A deferred action runs, it does not ring: its push says what it did (AD-135)
+    if (!t.mine || t.action || left > 0 || left <= -5000 || rung.has(t.id)) continue;
     rung.add(t.id);
     if (document.hidden) continue;
     chime();

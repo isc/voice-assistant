@@ -126,6 +126,12 @@ def get_tool_definitions(
     `vacuum_rooms`: the rooms it knows, if it can clean some only (AD-107);
     `vacuum_schedules`: whether its weekly schedules can be changed from here (AD-108); `building_door`: whether
     some home has a building's street door to open (AD-111); `photos`: whether the family's photos are (AD-112)."""
+    # An action for later (AD-135): said in full by turn_on, referred to by the others (AD-115). Not on play_radio, a
+    # radio for later being rare and the prompt near its 8K
+    when = "Seulement si l'action est pour plus tard : « dans 10 min », « à 19:00 »"
+    later = {"later": {"type": "string", "description": when}}
+    later_too = {"later": {"type": "string", "description": "Comme pour turn_on"}}
+
     # Weather is always available (no HA dependency)
     weather_tool = {
         "name": "get_weather",
@@ -173,7 +179,9 @@ def get_tool_definitions(
     timer_tools = [
         {
             "name": "set_timer",
-            # « rappelle-moi dans 20 minutes de… » became an event, 10 times of 10, once events took reminders (AD-126)
+            # « rappelle-moi dans 20 minutes de… » became an event, 10 times of 10, once events took reminders (AD-126).
+            # « Il ne fait que sonner : une action pour plus tard, c'est son outil avec later » made « mets de l'opéra
+            # sur la Sonos » a radio, 10 of 10 (AD-135): `later` on turn_on is enough
             "description": "Mettre un minuteur (ex: 5 minutes, 1 heure 30), aussi « rappelle-moi dans 20 minutes »",
             "parameters": {
                 "type": "object",
@@ -406,7 +414,7 @@ def get_tool_definitions(
             "description": "Arrêter la lecture (radio, musique) en cours",
             "parameters": {
                 "type": "object",
-                "properties": {"room": media_room_param},
+                "properties": {"room": media_room_param, **later_too},
                 "required": [],
             },
         },
@@ -455,10 +463,12 @@ def get_tool_definitions(
         media_tools += [
             {
                 "name": "play_music",
+                # « de l'opéra »: once `later` was offered, « mets de l'opéra sur la Sonos » became France Musique Opéra
+                # 0 to 5 times of 10, against 9 on main (AD-135); with it, 10 of 10
                 "description": (
                     "Mettre de la musique sur Spotify : un artiste, un titre, un album, une "
                     "playlist, un genre ou une ambiance (ex: « mets du Daft Punk », « joue "
-                    "Get Lucky », « mets ma playlist du matin », « mets du jazz »). "
+                    "Get Lucky », « mets ma playlist du matin », « mets du jazz », « de l'opéra »). "
                     "Pas pour les radios en direct (play_radio)."
                 ),
                 "parameters": {
@@ -635,6 +645,7 @@ def get_tool_definitions(
                         "enum": list(climate_modes),
                         "description": "Seulement si la demande en dit un",
                     },
+                    **later_too,
                 },
                 "required": ["entity"],
             },
@@ -649,6 +660,7 @@ def get_tool_definitions(
                     "entity": {"type": "string", "description": "Nom du thermostat"},
                     "room": room_param,
                     "temperature": {"type": "number", "description": "Température en degrés Celsius"},
+                    **later_too,
                 },
                 "required": ["entity", "temperature"],
             },
@@ -770,6 +782,7 @@ def get_tool_definitions(
                             ),
                         },
                         **elsewhere,
+                        **later_too,
                     },
                     "required": ["entity", "mode"],
                 },
@@ -864,6 +877,7 @@ def get_tool_definitions(
                         "type": "integer",
                         "description": "Luminosité 0-100, seulement pour les lumières",
                     },
+                    **later,
                 },
                 "required": ["entity"],
             },
@@ -876,6 +890,7 @@ def get_tool_definitions(
                 "properties": {
                     "entity": {"type": "string", "description": "Nom de l'appareil"},
                     "room": room_param,
+                    **later_too,
                 },
                 "required": ["entity"],
             },
@@ -899,6 +914,7 @@ def get_tool_definitions(
                         ),
                     },
                     "room": room_param,
+                    **later_too,
                 },
                 "required": ["entity"],
             },
@@ -911,7 +927,7 @@ def get_tool_definitions(
             ),
             "parameters": {
                 "type": "object",
-                "properties": cover_params,
+                "properties": {**cover_params, **later_too},
                 "required": ["entity"],
             },
         },

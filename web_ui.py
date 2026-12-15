@@ -22,6 +22,7 @@ from ha_client import quieted
 from photos import SIZES
 from sites import Household, Site, is_another_s_box, site_at_address
 from spotify import CONTROLS
+from timer import due_at
 from vad import MAX_SECONDS, WAIT_FOR_FOLLOW_UP, WAIT_FOR_SPEECH, SpeechEnd, Transcribed
 
 logger = logging.getLogger(__name__)
@@ -534,7 +535,9 @@ def setup_routes(app, server):
                 "id": timer.id,
                 "name": timer.name,
                 "seconds_left": timer.seconds_left,
-                "alarm": timer.target_time if timer.is_alarm else None,
+                # A deferred action shows when it runs, as an alarm, and its tool (AD-135)
+                "alarm": timer.target_time if timer.is_alarm else due_at(timer) if timer.action else None,
+                "action": timer.action and timer.action["call"]["function"],
                 "mine": client is not None and timer.client == client,  # it rings on this phone (AD-070)
             }
             for timer in server.timer_manager.get_timers(client)

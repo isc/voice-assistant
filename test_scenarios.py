@@ -935,6 +935,22 @@ def makes_event(hour: int, weekday: Optional[int] = None, days: Optional[int] = 
     return check
 
 
+def deferred(name: str):
+    """An action for later (AD-135): kept in a timer whose name has `name`, a pattern, nothing sent now, and the reply
+    says when, never that it is done."""
+
+    def check(t):
+        from ha_client import fold
+
+        # A timer only rings, whatever its name says (« Éteindre la clim des combles »)
+        later = any(c["args"].get("later") for c in t.calls)
+        kept = later and any(re.search(name, fold(str(timer))) for timer in t.timers)
+        when = re.search(r"\d|heure|minute", t.said) and not re.search(r"j'ai (bien )?(eteint|allume|ferme)", t.said)
+        return kept and not t.sent and bool(when), f"« {name} » kept for later and nothing done now; {t.timers}, {t.sent}"
+
+    return check
+
+
 def timers_left(*left: str):
     """The alarms or timers still set after it, by hour or name."""
     return lambda t: (sorted(map(str, t.timers)) == sorted(left), f"timers left: {', '.join(left) or 'none'}")
@@ -1506,6 +1522,21 @@ SCENARIOS = [
                                                          r"(?:j'ai|est|a ete) (?:bien )?(?:supprime|annule|retire)"),
          agenda(("Cours de piano Zoé", 1, "10:00", "11:00"), ("Cours de piano Charlie", 1, "17:00", "18:00"))),
         ("Celui de Charlie.", agenda_is("Cours de piano Zoé"), {}),
+    ]),
+    # An action for later (AD-135): « éteins la clim comble dans 10 minutes » was a timer that only rang, the model
+    # saying it would turn it off (Strasbourg, 2026-12-14). A timer, a reminder stay timers
+    ("AD-135 later, in minutes", "strasbourg", {"climate.clim_combles": "heat"}, [
+        ("Éteins la clim des combles dans 10 minutes.", deferred("eteindre clim combles"), {}),
+    ]),
+    ("AD-135 later, at an hour", "strasbourg", {}, [
+        ("Allume la lampe du salon à 19h.", deferred("allumer lampe salon"), {}),
+        ("Ferme le volet du salon dans une demi-heure.", deferred("fermer volet salon"), {}),
+    ]),
+    ("AD-135 a timer stays a timer", "strasbourg", {}, [
+        ("Mets un minuteur de 10 minutes.", lambda t: (
+            not t.sent and len(t.timers) == 1 and t.calls[0]["function"] == "set_timer", "a timer"), {}),
+        ("Rappelle-moi dans 20 minutes de sortir le linge.", lambda t: (
+            not t.sent and len(t.timers) == 2 and t.calls[0]["function"] == "set_timer", "a second timer"), {}),
     ]),
 ]  # fmt: skip
 

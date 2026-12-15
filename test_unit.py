@@ -5936,7 +5936,7 @@ class TestTimersSurviveARestart(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs(level="WARNING") as logs:
             server._restore_timers()
         self.assertIn("due 60 min ago: dropped", "\n".join(logs.output))
-        self.assertEqual(self.saved()["paris"], [{**due, "is_active": True}])
+        self.assertEqual(self.saved()["paris"], [{**due, "is_active": True, "action": None}])
         await asyncio.sleep(0.05)
         server.push.send.assert_awaited_once()  # the phone at once
         server._announce_timer_finished.assert_not_awaited()  # the satellite not connected yet
@@ -6185,6 +6185,105 @@ class TestTimersOnThePhone(unittest.IsolatedAsyncioTestCase):
         self.server.push.send.assert_awaited_once_with(
             "phone42", {"title": "Alarme", "body": "Il est 07:30, c'est l'heure !", "tag": alarm.id}
         )
+
+
+class TestWhenLater(unittest.TestCase):
+    """When a deferred action is due, as the model writes it (AD-135)."""
+
+    def test_in_and_at(self):
+        from timer import seconds_until
+
+        for said, seconds in (("dans 10 min", 600), ("dans 10 minutes", 600), ("10", 600), ("dans 1 h 30", 5400),
+                              ("dans 1h30", 5400), ("dans une heure", 3600), ("dans 2 heures", 7200)):  # fmt: skip
+            self.assertEqual(seconds_until(said), seconds, said)
+        with patch("timer.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 14, 18, 30)
+            with patch("timer.time.time", return_value=datetime(2026, 12, 14, 18, 30).timestamp()):
+                for said, seconds in (("à 19:00", 1800), ("19h", 1800), ("à 9 h 30", 15 * 3600), ("18h", 23.5 * 3600)):
+                    self.assertEqual(seconds_until(said), seconds, said)
+        for said in ("demain", "0", "dans 25 h", ""):
+            with self.assertRaises(ValueError):
+                seconds_until(said)
+
+
+class TestDeferredActions(unittest.IsolatedAsyncioTestCase):
+    """« Éteins la clim des combles dans 10 minutes » was a timer that only rang, the model saying it would turn it
+    off (Strasbourg, 2026-12-14): the call itself, kept in a timer, runs when due (AD-135)."""
+
+    def setUp(self):
+        from aioesphomeapi import VoiceAssistantTimerEventType as Event
+        from web_ui import ExchangeLog
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.finished = Event.VOICE_ASSISTANT_TIMER_FINISHED
+        server = self.server = make_server({})
+        server.exchange_log = ExchangeLog(Path(tmp.name) / "exchanges.json")
+        server.push = MagicMock(send=AsyncMock(return_value=True))
+        self.client = server.ha_client = make_client()
+        self.client.areas = {"salon": "Salon", "combles": "Combles"}
+        self.client.entities = {
+            eid: {"friendly_name": name, "domain": eid.split(".")[0], "state": "heat", "area_id": room.lower(),
+                  "area_name": room, "attributes": {"hvac_modes": ["off", "heat"]}}
+            for eid, name, room in (("climate.rdc", "Clim RDC", "Salon"), ("climate.combles", "Clim combles", "Combles"))
+        }  # fmt: skip
+        self.client.get_entity_state = AsyncMock(return_value={"state": "heat", "attributes": {"hvac_modes": ["off", "heat"]}})
+        self.client._post_service = AsyncMock(return_value=(200, None))
+        self.esp = server.devices[server.site.name] = MagicMock()
+        self.addCleanup(server.timer_manager.cancel_all)
+
+    async def defer(self, args, client="phone42", said="Éteins la clim des combles dans 10 minutes"):
+        self.server.new_request(client)
+        self.server._said = said
+        return await self.server.execute_function("turn_off", args)
+
+    async def test_kept_then_run_when_due(self):
+        from timer import format_timers_for_prompt
+
+        said = await self.defer({"entity": "clim combles", "later": "dans 10 min"})
+        self.assertRegex(said, r"^Prévu pour (aujourd'hui|demain) \(\w+ \d+ \w+\) à \d\d:\d\d, dans 10 minutes : éteindre Clim combles\. "
+                         r"Rien n'est fait d'ici là\.$")
+        self.client._post_service.assert_not_awaited()
+        (timer,) = self.server.timer_manager.get_timers()  # the satellite's requests see it, and may cancel it
+        self.assertIn("action « éteindre Clim combles » prévue à", format_timers_for_prompt([timer]))
+        await asyncio.sleep(0)  # STARTED
+        self.esp.send_voice_assistant_timer_event.assert_not_called()  # no countdown on the ring, no ring
+
+        self.server.new_request(None)  # another request meanwhile: the action keeps its own
+        self.server._said = "Allume la lampe"
+        await self.server._handle_timer_event(self.server.site, self.finished, timer)
+        self.assertEqual(self.client._post_service.await_args.args[:2], ("climate", "turn_off"))
+        entry = self.server.exchange_log.entries[-1]
+        self.assertEqual((entry["source"], entry["client"]), ("later", "phone42"))
+        self.assertRegex(entry["input"], r"^Prévu à \d\d:\d\d : éteindre Clim combles$")
+        self.assertEqual(entry["tool_calls"][0]["args"], {"entity": "clim combles"})
+        (client, message), _ = self.server.push.send.await_args
+        self.assertEqual((client, message["tag"]), ("phone42", timer.id))
+        self.esp.send_voice_assistant_timer_event.assert_not_called()
+
+    async def test_nothing_kept_for_what_cannot_be(self):
+        self.assertEqual(await self.defer({"entity": "four", "later": "dans 10 min"}), "Rien n'a été fait : « four » non trouvé")
+        said = await self.defer({"entity": "clim combles", "later": "demain"})
+        self.assertTrue(said.startswith("Rien n'a été fait : quand, plus tard ?"), said)
+        self.assertEqual(self.server.timer_manager.get_timers("phone42"), [])
+
+    async def test_no_shortcut_sets_it_again(self):
+        from voice_server import _redoable
+
+        self.assertFalse(_redoable("turn_off", {"entity": "clim combles", "later": "dans 10 min"}))
+        self.assertTrue(_redoable("turn_off", {"entity": "clim combles"}))
+
+    async def test_survives_a_restart(self):
+        from timer import Timer, saved
+
+        await self.defer({"entity": "clim combles", "later": "à 7h"})
+        (timer,) = self.server.timer_manager.get_timers()
+        again = Timer(**json.loads(json.dumps(saved(timer))))
+        self.assertEqual(again.action, timer.action)
+        self.assertEqual(again.action["request"]["said"], "Éteins la clim des combles dans 10 minutes")
+        self.server.new_request(None)
+        await self.server._handle_timer_event(self.server.site, self.finished, again)
+        self.assertEqual(self.client._post_service.await_args.args[:2], ("climate", "turn_off"))
 
 
 class TestTimersOnThePhoneRoutes(unittest.IsolatedAsyncioTestCase):
