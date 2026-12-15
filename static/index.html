@@ -504,7 +504,8 @@ function botMsg(e) {
   const pics = calls.filter((tc) => tc.image && !gone.has(tc.image.url)).map(({image: p}) => `<figure class="pic"><a href="${esc(p.url)}" target="_blank" rel="noopener noreferrer"><img src="${esc(p.url)}" alt="${esc(p.caption)}" loading="lazy" decoding="async" referrerpolicy="no-referrer"></a><figcaption>${esc(p.caption)}</figcaption></figure>`).join('')
     // The family's photos show_photos found, a strip of thumbnails, each opening its larger one (AD-112)
     + calls.filter((tc) => tc.photos).map(({photos}) => `<div class="photos">${photos.map((p) => ({...p, thumb: p.url + '?size=thumbnail'})).filter((p) => !gone.has(p.thumb)).map((p) => `<a class="photo" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer"><img src="${esc(p.thumb)}" alt="${esc(p.caption)}" title="${esc(p.caption)}" loading="lazy" decoding="async"></a>`).join('')}</div>`).join('');
-  const confirms = offers(e).map(({function: f, confirm: c}) => `<button class="confirm" data-confirm="${esc(c.id)}" data-label="${esc(`${c.action} · ${c.target}`)}">${icon(toolOf(f)[1])}<span>${esc(c.action)}<small>${esc(c.target)}</small></span></button>`).join('');
+  // A lock that pulls its latch has « Ouvrir » beside « Déverrouiller », on the same offer (AD-136)
+  const confirms = offers(e).map(({function: f, confirm: c}) => [c.action, c.open].filter(Boolean).map((action) => `<button class="confirm" data-confirm="${esc(c.id)}"${action === c.open ? ' data-open' : ''} data-label="${esc(`${action} · ${c.target}`)}">${icon(toolOf(f)[1])}<span>${esc(action)}<small>${esc(c.target)}</small></span></button>`).join('')).join('');
   return `<div class="msg bot">${bubble}${pics}${acts}${confirms}${debug ? fmtDebug(e) : ''}</div>`;
 }
 
@@ -520,7 +521,7 @@ async function confirmOffer(button) {
   vibrate(30);
   const p = addPending(button.dataset.label, 'confirm');
   try {
-    await post('api/confirm', tagged({offer: id}));
+    await post('api/confirm', tagged({offer: id, open: 'open' in button.dataset}));
   } catch (err) {
     if (offline(err)) tapped.delete(id);
     toast(offline(err) ? "Pas de connexion, rien n'a été fait" : 'Trop tard : redemandez');

@@ -390,6 +390,20 @@ def alarm_mode(said) -> Optional[str]:
 # How long an alarm takes to say it is armed or disarmed: Charras's goes through the Somfy cloud and back
 # through SomfyProtect2MQTT, which reads the site again a second after each order (AD-083)
 ALARM_CONFIRM_SECONDS = 15
+# A lock's states, as said
+_LOCK_WORDS = {
+    "locked": "verrouillée",
+    "unlocked": "déverrouillée",
+    "locking": "en cours de verrouillage",
+    "unlocking": "en cours de déverrouillage",
+    "jammed": "bloquée",
+    "open": "ouverte",
+    "opening": "en cours d'ouverture",
+}
+# LockEntityFeature.OPEN: a lock that pulls its latch, which opens the door unlocked or not (Strasbourg's Nuki)
+LOCK_OPEN = 1
+# How long a tap's unlock or open is awaited: a Nuki over MQTT is unlocked or open within 1 to 6 s
+LOCK_CONFIRM_SECONDS = 15
 
 
 def cover_kind(info: dict) -> Optional[str]:
@@ -1078,9 +1092,28 @@ class HAClient:
             return refused
         return await self._call_service(domain, service, entity_id, **kwargs)
 
-    async def unlock(self, entity_id: str) -> str:
-        """Unlock a door: only for a tap on the web app's confirmation button, never for the model (AD-068)."""
-        return await self._call_service("lock", "unlock", entity_id)
+    def can_open(self, entity_id: str) -> bool:
+        """Whether a lock pulls its latch (LOCK_OPEN), which unlock() then offers to do."""
+        return bool(int(self.entities.get(entity_id, {}).get("attributes", {}).get("supported_features") or 0) & LOCK_OPEN)
+
+    async def unlock(self, entity_id: str, open_door: bool = False) -> str:
+        """Unlock a door, or with `open_door` pull its latch, which opens it: only for a tap on the web app's
+        confirmation button, never for the model (AD-068, AD-136). Awaited until the lock says it is so: HA's 200
+        is the order handed on, and a lock already unlocked is not unlocked again (Paloma's « en cours de
+        déverrouillage » moved nothing, and the door stayed shut)."""
+        name = self.display_name(entity_id)
+
+        def words(state: dict, adverb: str = "") -> str:
+            return f"{name} est {f'{adverb} ' if adverb else ''}{_LOCK_WORDS.get(state['state'], state['state'])}"
+
+        if not open_door and ((await self.get_entity_state(entity_id)) or {}).get("state") in ("unlocked", "open"):
+            reply = f"{name} était déjà déverrouillée : rien n'a bougé"
+            return f"{reply}. « Ouvrir » tire le pêne" if self.can_open(entity_id) else reply
+        if error := await self._send("lock", "open" if open_door else "unlock", entity_id):
+            return error
+        # Opening, the Nuki is opening, open, then unlocked: 4 to 9 s of the first two, read every half second
+        wanted = {"opening", "open"} if open_door else {"unlocked", "open"}
+        return await self._reached(entity_id, wanted, LOCK_CONFIRM_SECONDS, words)
 
     async def open_building_door(self) -> str:
         """The building's street door released by its button, config.local.json's, the one button the server presses
@@ -1492,7 +1525,6 @@ class HAClient:
             ("media_player", "volume_up"): "Plus fort",
             ("media_player", "volume_down"): "Moins fort",
             ("lock", "lock"): f"{display_name} en cours de verrouillage",
-            ("lock", "unlock"): f"{display_name} en cours de déverrouillage",
             ("select", "select_option"): f"{display_name} en mode {kwargs.get('option', '?')}",
             # « Passe l'aspirateur dans la cuisine » got « je lance l'aspirateur dans la cuisine » (AD-106)
             ("vacuum", "start"): (
@@ -1552,16 +1584,7 @@ class HAClient:
             return f"{self.display_name(entity_id)} en mode {state}{_setpoint_words(state, setpoint)}"
 
         if domain == "lock":
-            state_map = {
-                "locked": "verrouillée",
-                "unlocked": "déverrouillée",
-                "locking": "en cours de verrouillage",
-                "unlocking": "en cours de déverrouillage",
-                "jammed": "bloquée",
-                "open": "ouverte",
-                "opening": "en cours d'ouverture",
-            }
-            return f"{friendly} est {state_map.get(state, state)}"
+            return f"{friendly} est {_LOCK_WORDS.get(state, state)}"
 
         if domain == "alarm_control_panel":
             return self.alarm_words(entity_id, state)

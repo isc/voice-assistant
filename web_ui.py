@@ -449,10 +449,12 @@ def setup_routes(app, server):
         """The app's « Déverrouiller » or « Désarmer », the button a request proposing to unlock a door or to
         disarm an alarm shows (AD-068, AD-083).
 
-        {"offer": the button's id, "client": the browser that asked, "site": its page's home}"""
+        {"offer": the button's id, "open": true for « Ouvrir » (AD-136), "client": the browser that asked, "site":
+        its page's home}"""
         body = await _read_body(request)
         await serve(request, body)
-        if not isinstance(offer := body.get("offer"), str) or not (reply := await server.confirm(offer)):
+        open_door = body.get("open") is True
+        if not isinstance(offer := body.get("offer"), str) or not (reply := await server.confirm(offer, open_door)):
             raise _json_error(web.HTTPGone, "no such offer: expired, used, or another browser's")
         return web.json_response(reply)
 

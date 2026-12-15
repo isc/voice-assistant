@@ -324,6 +324,8 @@ _CONFIRMABLE = {
         "disarm",
     ),
 }
+# The second button of a lock that pulls its latch (AD-136)
+_OPEN = "Ouvrir"
 # Tool results saying nothing was done (« Appareil volet non trouvé », « Sonos ne répond pas (hors ligne) »):
 # flagged in the log, so that the web app shows them beside a reply that may claim otherwise
 _NOTHING_DONE = re.compile(
@@ -2134,32 +2136,40 @@ class VoiceAssistantServer:
         # What the button says, what under it, and how long the page shows it
         where = f"{name} · {self.site.name.capitalize()}" if len(self.sites) > 1 else name
         call["confirm"] = {"id": offer_id, "action": confirmable.verb, "target": where, "seconds": CONFIRM_SECONDS}
+        buttons = f"le bouton « {confirmable.verb} »"
+        if function_name == "unlock" and self.ha_client.can_open(entity_ids[0]):
+            # A lock that pulls its latch: a second button beside, the door opened, unlocked or not (AD-136)
+            call["confirm"]["open"] = _OPEN
+            buttons = f"le bouton « {confirmable.verb} » ou « {_OPEN} » (qui tire le pêne et ouvre la porte)"
         logger.info(f"{confirmable.verb} offered: {entity_ids[0]} ({self.site.label})")
         return (
-            f"Rien n'est fait : {confirmable.stays.format(name=name)} tant que l'utilisateur n'a pas touché le bouton "
-            f"« {confirmable.verb} » affiché sous ta réponse. Dis-lui de le toucher pour confirmer (aucune "
-            "notification n'est envoyée)"
+            f"Rien n'est fait : {confirmable.stays.format(name=name)} tant que l'utilisateur n'a pas touché {buttons} "
+            "affiché sous ta réponse. Dis-lui de le toucher pour confirmer (aucune notification n'est envoyée)"
         )
 
-    async def confirm(self, offer_id: str) -> Optional[dict]:
-        """A tap on the web app's « Déverrouiller » or « Désarmer »: what its request proposed, done if the tap
-        comes from the browser that asked, in time, once (AD-068, AD-083). Logged as that browser's request, at
-        the home its page is on, which may not be the device's. None if no such offer waits."""
+    async def confirm(self, offer_id: str, open_door: bool = False) -> Optional[dict]:
+        """A tap on the web app's « Déverrouiller » or « Désarmer », or « Ouvrir » (`open_door`) beside the first
+        when the lock can (AD-136): what its request proposed, done if the tap comes from the browser that asked,
+        in time, once (AD-068, AD-083). Logged as that browser's request, at the home its page is on, which may
+        not be the device's. None if no such offer waits."""
         offer = self._offers.get(offer_id)
         if not offer or offer.site not in self.sites or offer.client != self._client or offer.expires < time.time():
             return None
+        confirm = offer.call["confirm"]
+        if open_door and "open" not in confirm:
+            return None
         del self._offers[offer_id]
         function_name = offer.call["function"]
-        logger.info(f"{function_name} confirmed: {offer.entity_id} ({offer.site.label})")
+        logger.info(f"{function_name} confirmed{' (open)' if open_door else ''}: {offer.entity_id} ({offer.site.label})")
         self._continue(self.conversation)
-        if not (ha_client := offer.site.ha_client):
+        method = getattr(offer.site.ha_client, _CONFIRMABLE[function_name].method, None)
+        if not method:
             result = "Home Assistant non disponible"
         else:
-            result = await getattr(ha_client, _CONFIRMABLE[function_name].method)(offer.entity_id)
-        confirm = offer.call["confirm"]
+            result = await (method(offer.entity_id, open_door=True) if open_door else method(offer.entity_id))
         confirm["done"] = True
         tool_calls = [{"function": function_name, "args": offer.call["args"], "result": result}]
-        label = f"{confirm['action']} · {confirm['target']}"  # as the button said it
+        label = f"{confirm['open'] if open_door else confirm['action']} · {confirm['target']}"  # as the button said it
         return self._log_app_action("confirm", label, tool_calls, [result])
 
     # === MEDIA PLAYER ===

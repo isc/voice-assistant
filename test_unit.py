@@ -1081,6 +1081,24 @@ class TestLock(unittest.IsolatedAsyncioTestCase):
         await server.execute_function("lock", {"entity": "porte"})
         self.client.call_service.assert_awaited_once_with("lock", "lock", "lock.smart_lock_pro")
 
+    async def test_a_tap_unlocks_until_the_lock_says_so(self):
+        """AD-136: Paloma « en cours de déverrouillage » was already unlocked, and its door stayed shut."""
+        lock, client = "lock.smart_lock_pro", self.client
+        client._send = AsyncMock(return_value=None)
+        client.get_entity_state = AsyncMock(return_value={"state": "unlocked"})
+        self.assertEqual(await client.unlock(lock), "Smart Lock Pro était déjà déverrouillée : rien n'a bougé")
+        client._send.assert_not_awaited()
+        client.entities[lock]["attributes"]["supported_features"] = 1  # a Nuki: it pulls its latch
+        self.assertIn("« Ouvrir » tire le pêne", await client.unlock(lock))
+        with patch("ha_client.asyncio.sleep", AsyncMock()):
+            client.get_entity_state = AsyncMock(side_effect=[{"state": "locked"}, {"state": "unlocked"}])
+            self.assertEqual(await client.unlock(lock), "Smart Lock Pro est déverrouillée")
+            client._send.assert_awaited_once_with("lock", "unlock", lock)
+            # Opened, unlocked or not: the latch pulled, without reading the state first
+            client.get_entity_state = AsyncMock(side_effect=[{"state": "unlocked"}, {"state": "opening"}])
+            self.assertEqual(await client.unlock(lock, open_door=True), "Smart Lock Pro est en cours d'ouverture")
+            client._send.assert_awaited_with("lock", "open", lock)
+
     async def test_ha_client_never_unlocks(self):
         for service in ("unlock", "open"):
             result = await self.client.call_service("lock", service, "lock.smart_lock_pro")  # no session: no HTTP
@@ -1159,6 +1177,25 @@ class TestUnlockAndOtherHome(unittest.IsolatedAsyncioTestCase):
         again = await client.post("/api/confirm", json={"offer": offer_id, "client": "phone42"})
         self.assertEqual(again.status, 410)
         self.paris.ha_client.unlock.assert_awaited_once()
+
+    async def test_a_lock_that_opens_offers_to(self):
+        """AD-136: « Ouvrir » beside « Déverrouiller » for a lock that pulls its latch, on the same offer."""
+        self.paris.ha_client.entities["lock.smart_lock_pro"]["attributes"]["supported_features"] = 1
+        call = await self.offer({"entity": "porte"})
+        self.assertEqual(call["confirm"]["open"], "Ouvrir")
+        self.assertIn("« Déverrouiller » ou « Ouvrir »", call["result"])
+        client = await self.client()
+        tap = {"offer": call["confirm"]["id"], "open": True, "client": "phone42"}
+        self.assertEqual((await client.post("/api/confirm", json=tap)).status, 200)
+        self.paris.ha_client.unlock.assert_awaited_once_with("lock.smart_lock_pro", open_door=True)
+        self.assertEqual(self.server.exchange_log.entries[-1]["input"], "Ouvrir · Smart Lock Pro · Paris")
+        self.assertEqual((await client.post("/api/confirm", json=tap)).status, 410)  # once
+        # A lock that cannot: no such button, and a tap that says it opens does nothing
+        call = await self.offer({"entity": "porte", "home": "charras"})
+        self.assertNotIn("open", call["confirm"])
+        tap = {"offer": call["confirm"]["id"], "open": True, "client": "phone42"}
+        self.assertEqual((await client.post("/api/confirm", json=tap)).status, 410)
+        self.charras.ha_client.unlock.assert_not_awaited()
 
     async def test_an_offer_expires(self):
         call = await self.offer({"entity": "porte"})
