@@ -1564,3 +1564,8 @@ This document tracks all architecture and technology decisions made for this pro
   - The model still opens nothing: `call_service` refuses `lock.open` as `lock.unlock` (AD-041, AD-068), and Ivan chose a tap for this door too.
 - **Rejected**: « Ouvrir » alone for such a lock (a Nuki's open also unlocks): someone leaving the door unlocked without opening it would have no button. A `later` or a shortcut for it: never, as for every unlock.
 - **Trade-off**: the result of « Ouvrir » is the latch pulled, as the lock says it; whether someone pushed the door, nothing says.
+
+### AD-137: A radio is said playing only once its speaker took it
+- **Context**: 2026-12-16, 20:55 to 21:00, Strasbourg: « Musique, trois top du classique sur l'appareil salon », then the app's shortcut twice. Their Cast group « Salon » (with the JBL 500) had dropped off HA at 20:50 and came back at 21:01. HA did not answer `play_media` within the session's 10 s, three times (`TimeoutError` in the log), and each result said « Musiq3 Top du Classique en cours de lecture »: `_media_play_url` dropped HA's result. Then « Sur l'appareil JBL 500 » found nothing playing to move, rightly, and the reply could only say it had failed.
+- **Decision**: `_media_play_url` returns HA's result when it says nothing was done. `play_radio` and `move_media` then read the speaker (`_still_plays`, a late answer may still have started it) and, not playing that station, say « Rien n'a été fait : Salon n'a pas lancé la lecture », keeping no radio (`site.radio`): a move leaves the radio where it plays.
+- **Rejected**: a longer timeout for `play_media`. A Cast group that answers starts within 1 to 3 s; one that does not, waited for longer, only delays the same answer.

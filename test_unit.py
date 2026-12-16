@@ -4904,6 +4904,25 @@ class TestMoveMedia(SpotifySpeakers, unittest.IsolatedAsyncioTestCase):
         self.assertIn("Rien n'a été fait", await self.move())
         self.assertEqual(await self.stops(), (0, []))
 
+    async def test_a_radio_that_does_not_start_is_not_said_playing(self):
+        """AD-137: Strasbourg's Cast group did not answer within 10 s, and the reply said « en cours de lecture »."""
+        ha = self.server.ha_client
+        ha.call_service = AsyncMock(return_value="Impossible de contacter Home Assistant")
+        ha.get_entity_state.return_value = {"state": "off", "attributes": {}}
+        args = {"station": "france inter", "room": "Google Home"}
+        result = await self.server.execute_function("play_radio", args)
+        self.assertEqual(result, "Rien n'a été fait : Google Home n'a pas lancé la lecture")
+        self.assertIsNone(self.server.site.radio)
+        # Started all the same, HA's answer late: said playing
+        ha.get_entity_state.return_value = {"state": "playing", "attributes": {"media_content_id": self.URL}}
+        self.assertEqual(await self.server.execute_function("play_radio", args), "France Inter en cours de lecture")
+        # Moved to a speaker that does not start: the radio stays where it plays
+        ha.get_entity_state.side_effect = [{"state": "playing", "attributes": {"media_content_id": self.URL}},
+                                           {"state": "off", "attributes": {}}]  # fmt: skip
+        self.assertEqual(await self.server.execute_function("move_media", {"room": "sonos"}),
+                         "Rien n'a été fait : Sonos Paris n'a pas lancé la lecture")  # fmt: skip
+        self.assertEqual(self.server.site.radio[0], ("ha", "media_player.google_home"))
+
 
 class TestStopMedia(SpotifySpeakers, unittest.IsolatedAsyncioTestCase):
     """Paris, 2026-10-21: « Stop. », France Inter on the Sonos, stopped the Google Home, which HA refused

@@ -2304,7 +2304,8 @@ class VoiceAssistantServer:
             # under the Sonos's (2026-10-14)
             previous = self.site.radio
             moved = previous and previous[1:] == (display_name, url) and previous[0] != target
-            await self._media_play_url(target, url)
+            if failed := await self._radio_failed(target, display_name, url):
+                return failed
             self.site.radio = (target, display_name, url)
             self._after_media_change(target)
             if moved and await self._still_plays(*previous):
@@ -2473,7 +2474,8 @@ class VoiceAssistantServer:
             source, station, url = radio
             if source == target:
                 return f"{station} est déjà sur {name}"
-            await self._media_play_url(target, url)
+            if failed := await self._radio_failed(target, station, url):
+                return failed
             self.site.radio = (target, station, url)
             self._in_background(self._media_command(source, MediaPlayerCommand.STOP, ha_service="media_stop"))
             self._after_media_change(target)
@@ -2590,8 +2592,9 @@ class VoiceAssistantServer:
 
     async def _media_play_url(
         self, target: tuple[str, str], url: str, content_type: str = "music", metadata: Optional[dict] = None
-    ) -> None:
-        """Start playback of an arbitrary media URL on the target speaker (or show it, for a picture).
+    ) -> Optional[str]:
+        """Start playback of an arbitrary media URL on the target speaker (or show it, for a picture): HA's result
+        when it says nothing was done, else None.
 
         metadata: Cast's media metadata, what a screen shows (HA's cast integration passes it on)."""
         self._take_over(target)
@@ -2602,9 +2605,9 @@ class VoiceAssistantServer:
             if api and key is not None:
                 logger.info(f"ESP media_player_command: play {url} on {ident} (key={key})")
                 api.media_player_command(key, media_url=url, announcement=False)
-            return
+            return None
         extra = {"extra": {"metadata": metadata}} if metadata else {}
-        await self.ha_client.call_service(
+        result = await self.ha_client.call_service(
             "media_player",
             "play_media",
             ident,
@@ -2612,6 +2615,15 @@ class VoiceAssistantServer:
             media_content_type=content_type,
             **extra,
         )
+        return result if _NOTHING_DONE.search(result) else None
+
+    async def _radio_failed(self, target: tuple[str, str], station: str, url: str) -> Optional[str]:
+        """A radio started on a speaker, None once it plays; else what to say. Strasbourg, 2026-12-16: HA did not
+        answer play_media on its Cast group within 10 s, three times, and each reply said « en cours de lecture »
+        (AD-137). A late answer may still have started it: the speaker's state says."""
+        if not await self._media_play_url(target, url) or await self._still_plays(target, station, url):
+            return None
+        return f"Rien n'a été fait : {self._speaker_name(target)} n'a pas lancé la lecture"
 
     async def _media_command(
         self, target: tuple[str, str], command: MediaPlayerCommand, ha_service: str, site: Optional[Site] = None
