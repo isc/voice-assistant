@@ -358,7 +358,7 @@ class Turn:
     map_rooms: Callable[[str], list]  # the rooms of the Roomba's map that a call's `room` names (AD-107)
     crossed: list[str]  # what the Home Assistants of the other household got: nothing, ever (AD-128)
     climates: dict[str, tuple]  # each air conditioner's state and setpoint after it (AD-130)
-    agenda: list[str]  # the titles of the calendar's events after it (AD-133)
+    agenda: list[dict]  # the calendar's events after it, as Google's API holds them (AD-133)
 
     @property
     def said(self) -> str:
@@ -835,11 +835,13 @@ def went_on(track: str, forgotten: bool = False):
 
 def _events_made(t) -> list[datetime]:
     """When each event a turn's create_event calls ask for starts; a call with no readable start left out."""
-    made = []
+    from calendar_client import _start
+
+    made, now = [], datetime.now(ZoneInfo(os.environ["TZ"]))
     for c in t.calls:
         with contextlib.suppress(ValueError, TypeError):
             if c["function"] == "create_event":
-                made.append(datetime.strptime(c["args"].get("start_datetime"), "%Y-%m-%d %H:%M"))
+                made.append(_start(c["args"].get("start_datetime") or "", now))
     return made
 
 
@@ -929,19 +931,73 @@ def agenda_left(t):
 
 def agenda_is(*titles: str):
     """The calendar holds these events after it, and no other."""
-    return lambda t: (sorted(t.agenda) == sorted(titles), f"the calendar's events: {', '.join(titles) or 'none'}, not {t.agenda}")
+
+    def check(t):
+        held = sorted(event["summary"] for event in t.agenda)
+        return held == sorted(titles), f"the calendar's events: {', '.join(titles) or 'none'}, not {held}"
+
+    return check
 
 
 def makes_event(hour: int, weekday: Optional[int] = None, days: Optional[int] = None):
-    """One event made at this hour, on this weekday or so many days from today."""
+    """One appointment made at this hour, on this weekday or so many days from today, notified ahead as the calendar's
+    owner set it: no reminder (AD-139)."""
 
     def check(t):
         made = _events_made(t)
         ok = len(made) == 1 and made[0].hour == hour and weekday in (None, made[0].weekday())
         ok = ok and days in (None, (made[0].date() - date.today()).days)
-        return ok, f"one event made at {hour}h" + ("" if weekday is None else f" on a {WEEKDAYS[weekday]}")
+        ok = ok and not any("reminders" in event for event in t.agenda)
+        return ok, f"one appointment made at {hour}h" + ("" if weekday is None else f" on a {WEEKDAYS[weekday]}")
 
     return check
+
+
+def reminder(hour: int, days: Optional[int] = 1):
+    """One reminder in the calendar, so many days from today (None: a Saturday or a Sunday), notified at its hour and
+    not before, the reply saying that hour, and that day at the week-end (AD-139)."""
+
+    def check(t):
+        day = "at the week-end" if days is None else f"in {days} days"
+        expect = f"a reminder {day} at {hour}h, said"
+        if len(t.agenda) != 1:
+            return False, f"{expect}, not {len(t.agenda)} events"
+        start = datetime.fromisoformat(t.agenda[0]["start"]["dateTime"])
+        hours = rf"\b0?{hour} ?(?:h(?:00)?\b|heures?|:00)" + (r"|\bmidi\b" if hour == 12 else "")
+        ok = {
+            "its day": start.weekday() >= 5 if days is None else (start.date() - date.today()).days == days,
+            "its hour": (start.hour, start.minute) == (hour, 0),
+            "notified then": t.agenda[0].get("reminders", {}).get("overrides") == AT_ITS_HOUR,
+            "the hour said": bool(re.search(hours, t.said)),
+            "the day said": days is not None or bool(re.search(r"\b(?:samedi|dimanche)\b", t.said)),
+        }
+        missed = ", ".join(what for what, held in ok.items() if not held)
+        return not missed, expect + (f" (missed: {missed})" if missed else "")
+
+    return check
+
+
+# A reminder's notification, as Google's API takes it: none of the calendar's own, 30 minutes before (AD-139)
+AT_ITS_HOUR = [{"method": "popup", "minutes": 0}]
+
+
+def asks_what_only(t):
+    """Nothing made yet, and one question: what to be reminded of, not when (AD-139)."""
+    asked = "?" in t.reply and not re.search(r"heure|quand", t.said)
+    return asked and not t.agenda and not t.timers, "asked what of, not the hour, nothing made"
+
+
+def asks_when(t):
+    """No day nor moment said: the question when, or a reminder at an hour the reply says, never a failure nor
+    « je te rappelle » with nothing made (AD-139)."""
+    asked = "?" in t.reply and re.search(r"heure|quand|jour|moment", t.said)
+    made = len(t.agenda) == 1 and re.search(r"\d ?h|midi", t.said)
+    return bool(made if t.agenda else asked) and "desole" not in t.said, "asked when, or one made and its hour said"
+
+
+def one_event_still(t):
+    """Asked whether it was made, it says so, and makes no second."""
+    return len(t.agenda) == 1 and "desole" not in t.said, f"one event still, not {len(t.agenda)}"
 
 
 def deferred(name: str):
@@ -1555,6 +1611,34 @@ SCENARIOS = [
         ("Rappelle-moi dans 20 minutes de sortir le linge.", lambda t: (
             not t.sent and len(t.timers) == 2 and t.calls[0]["function"] == "set_timer", "a second timer"), {}),
     ]),
+    # « Tu peux mettre un rappel pour demain matin » had its hour asked three times over (2026-12-16, AD-139): a
+    # moment of the day is an hour, said back, and corrected in a word
+    ("AD-139 demain matin, in two turns", "paris", {}, [
+        ("Tu peux mettre un rappel pour demain matin.", asks_what_only, {}),
+        ("pour rappeler la hauteur de la tour Eiffel 330 mètres", reminder(8), {}),
+        ("Plutôt à 9h.", reminder(9), {}),
+        ("Non, plutôt demain soir.", reminder(19), {}),
+        ("Tu l'as bien créé, ce rappel ?", one_event_still, {}),
+    ]),
+    # No day said: « Tu veux que je le fasse à quelle heure ? » is no claim, and was not to be challenged as one
+    ("AD-139 no day said", "paris", {}, [("Rappelle-moi d'appeler le plombier.", asks_when, {})]),
+    ("AD-139 demain matin", "paris", {}, [("Rappelle-moi demain matin d'appeler le plombier.", reminder(8), {})]),
+    ("AD-139 demain midi", "paris", {}, [("Rappelle-moi demain midi de sortir le poulet.", reminder(12), {})]),
+    ("AD-139 demain après-midi", "paris", {}, [("Mets un rappel demain après-midi pour le colis.", reminder(14), {})]),
+    ("AD-139 demain soir", "paris", {}, [("Rappelle-moi demain soir de sortir les poubelles.", reminder(19), {})]),
+    ("AD-139 demain", "paris", {}, [("Rappelle-moi demain d'acheter du pain.", reminder(9), {})]),
+    ("AD-139 ce week-end", "paris", {}, [("Rappelle-moi ce week-end de tondre la pelouse.", reminder(10, None), {})]),
+    ("AD-139 an hour said", "paris", {}, [("Rappelle-moi demain à 18h d'appeler maman.", reminder(18), {})]),
+    ("AD-139 an appointment", "paris", {}, [
+        ("Ajoute le dentiste demain à 10h.", makes_event(10, days=1), {}),
+        ("Ajoute aussi le coiffeur mardi à 15h, avec un rappel.", makes_event(15, weekday=1), {}),
+    ]),
+    # Its day alone moved, it keeps its hour: not a reminder's 9h
+    ("AD-139 moved to another day", "paris", {}, [
+        ("Décale le dentiste de demain à après-demain.", lambda t: (
+            [e["start"]["dateTime"][:16] for e in t.agenda] == [f"{date.today() + timedelta(days=2)}T15:00"],
+            "the dentist the day after tomorrow, at 15h still"), agenda(("Dentiste", 1, "15:00", "16:00"))),
+    ]),
 ]  # fmt: skip
 
 
@@ -1588,7 +1672,7 @@ async def replay(snapshot: dict, site: str, states: dict, turns: list):
             reply, list(server._last_tool_calls), new[site], server._spotify_here, wall, robot, pressed, timers,
             lambda room: robot_home.rooms_named(room, list(robot_home.vacuum_map("vacuum.parispi")["rooms"]))[0],
             [path for other in others for path in other.asked], fake.climates(),
-            [item["summary"] for item in getattr(server.calendar_client, "items", [])],
+            copy.deepcopy(getattr(server.calendar_client, "items", [])),
         )  # fmt: skip
     for each in server.every_site:
         each.timer_manager.cancel_all()

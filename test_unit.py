@@ -766,6 +766,20 @@ class TestActionClaimDetection(unittest.TestCase):
         ]:
             self.assertTrue(claims_completed_action(text), text)
 
+    def test_a_reminder_said_made(self):
+        """« C'est noté, je te le rappelle demain matin », and no event made (AD-139); not what it tells or asks."""
+        for text in (
+            "C'est noté, je te le rappelle demain matin.", "D'accord, je te rappellerai d'appeler le plombier.",
+            "Je te le rappelle demain matin. Autre chose ?",
+        ):  # fmt: skip
+            self.assertTrue(claims_completed_action(text), text)
+        for text in (
+            "Je te rappelle que tu as un rendez-vous à 10h.",
+            "C'est noté, je te rappelle d'appeler le plombier. Tu veux que je le fasse à quelle heure ?",
+            "Que souhaites-tu que je rappelle demain matin ?",
+        ):
+            self.assertFalse(claims_completed_action(text), text)
+
     def test_promises(self):
         """What a reply says it is about to do: nothing follows a reply (AD-133)."""
         from llm import promises_action, without_promises
@@ -3823,6 +3837,63 @@ class TestCalendarEvents(unittest.IsolatedAsyncioTestCase):
         with patch("places._search", AsyncMock(side_effect=AssertionError("searched"))):
             for said in ("12 rue Cler", "rue Cler", "chez Clémence", ""):
                 self.assertIsNone(await address_of(said), said)
+
+    def test_a_moment_has_its_hour(self):
+        """« Un rappel pour demain matin » had its hour asked three times over (2026-12-16, AD-139)."""
+        from calendar_client import _start
+
+        def start(said, now="2026-12-17 22:40"):  # a Thursday
+            return f"{_start(said, datetime.fromisoformat(now)):%Y-%m-%d %H:%M}"
+
+        for said, when in {
+            "2026-12-18 10:30": "2026-12-18 10:30", "2026-12-18 matin": "2026-12-18 08:00", "2026-12-18 midi": "2026-12-18 12:00",
+            "2026-12-18 après-midi": "2026-12-18 14:00", "2026-12-18 Soir": "2026-12-18 19:00", "2026-12-18": "2026-12-18 09:00",
+            # The week-end, from the Friday the model writes as from today
+            "2026-12-18 week-end": "2026-12-19 10:00", "week-end": "2026-12-19 10:00", "2026-12-26 week-end": "2026-12-26 10:00",
+        }.items():  # fmt: skip
+            self.assertEqual(start(said), when, said)
+        # Today's, its hour gone: soon. A day gone by stays it
+        self.assertEqual(start("2026-12-17 soir"), "2026-12-17 23:30")
+        self.assertEqual(start("soir", "2026-12-17 20:10"), "2026-12-17 21:00")
+        self.assertEqual(start("2026-12-17 soir", "2026-12-17 15:00"), "2026-12-17 19:00")
+        self.assertEqual(start("2026-12-16 matin"), "2026-12-16 08:00")
+        # Saturday's hour gone: Sunday; Sunday's: the next Saturday
+        self.assertEqual(start("week-end", "2026-12-19 15:00"), "2026-12-20 10:00")
+        self.assertEqual(start("week-end", "2026-12-20 15:00"), "2026-12-26 10:00")
+        for said in ("", "demain", "2026-12-18 fin de journée", "2026-13-40 matin", "2026-12-18 25:00"):
+            with self.assertRaises(ValueError, msg=said):
+                start(said)
+
+    async def test_a_reminder_is_notified_at_its_hour(self):
+        """The calendar notifies 30 minutes ahead: right for the dentist, not for « rappelle-moi à 8h » (AD-139)."""
+        bodies = []
+        self.client._insert_event = lambda body: bodies.append(body) or {**body, "id": "new"}
+        create, at_its_hour = self.client.create_event, {"useDefault": False, "overrides": [{"method": "popup", "minutes": 0}]}
+        data = json.loads(await create("Plombier", "2100-12-18 matin", reminder=True))
+        self.assertEqual(bodies[-1]["reminders"], at_its_hour)
+        self.assertTrue(data["note"].endswith("samedi 18 décembre à 8h"), data["note"])
+        await create("Dentiste", "2100-12-18 10:00")
+        self.assertNotIn("reminders", bodies[-1])
+        data = json.loads(await create("Plombier", "2026-12-01 08:00", reminder=True))  # it would never be notified
+        self.assertIn("déjà passé", data["error"])
+        self.assertEqual(len(bodies), 2)
+
+    def test_an_appointment_with_a_reminder_is_no_reminder(self):
+        server = make_server()
+        server.new_request("phone42")
+        args = {"title": "Dentiste", "start_datetime": "2026-12-22 10:00", "reminder": True}
+        for said, reminder in (("Ajoute le dentiste mardi à 10h avec un rappel", False), ("Rappelle-moi le dentiste mardi", True)):
+            server._said = said
+            self.assertEqual(server._as_asked("create_event", args), ("create_event", {**args, "reminder": reminder}))
+
+    async def test_moved_its_hour_is_to_be_said(self):
+        data = json.loads(await self.client.update_event("Dîner avec Paul", "2026-10-20", start_datetime="2026-10-20 soir"))
+        self.assertIn("T19:00:00", self.patched[0][1]["start"]["dateTime"])
+        self.assertTrue(data["note"].endswith("à 19h"), data["note"])
+        self.assertNotIn("note", json.loads(await self.client.update_event("Dîner avec Paul", "2026-10-20", title="Dîner")))
+        # Its day alone: it keeps its hour
+        await self.client.update_event("Dîner avec Paul", "2026-10-20", start_datetime="2026-10-22")
+        self.assertIn("2026-10-22T20:00:00", self.patched[-1][1]["start"]["dateTime"])
 
     async def test_nothing_to_change(self):
         data = json.loads(await self.client.update_event("Dîner avec Paul", "2026-10-20"))

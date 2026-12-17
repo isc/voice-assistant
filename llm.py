@@ -59,6 +59,9 @@ _ACTION_CLAIM = re.compile(
     # on the Nest Hub (2026-10-26). By its object, as « laisser » and « passer » say other things
     r"\b(?:je |j'ai |j')(?:vais |bien )?\w+ (?:le son|la musique|la radio) sur\b"
 )
+# « C'est noté, je te le rappelle demain matin », and no reminder made (AD-139). « Je te rappelle que… » tells
+_REMINDER_CLAIM = re.compile(r"\bje (?:(?:te|vous|le|la|les) )*rappelle(?:rai)?\b(?! qu)")
+_ASKS_WHEN = re.compile(r"\b(?:heure|quand|jour|moment)\b[^.!?]*\?")
 
 
 def claims_completed_action(text: str) -> bool:
@@ -67,9 +70,13 @@ def claims_completed_action(text: str) -> bool:
     Only meaningful when the model called no function at all — in that case the
     claim is false by construction, since nothing was executed. Questions are left
     out: « souhaitez-vous que je lance de la musique ? » offers an action, and
-    challenging it once pushed the model into playing music nobody asked for.
+    challenging it once pushed the model into playing music nobody asked for. A reminder that asks when
+    (« je te rappelle d'appeler le plombier. À quelle heure ? ») claims nothing: challenged, the model gave
+    « Désolé, je n'ai pas réussi » or a reminder at an hour of its own (AD-139).
     """
-    return bool(_ACTION_CLAIM.search(_asserted(text)))
+    said = _asserted(text)
+    reminds = _REMINDER_CLAIM.search(said) and not _ASKS_WHEN.search(fold(text))
+    return bool(_ACTION_CLAIM.search(said) or reminds)
 
 
 def _asserted(text: str) -> str:
@@ -282,11 +289,13 @@ def get_tool_definitions(
                 "name": "create_event",
                 # « rajoute sur ce rendez-vous qu'il a lieu au… » made a second event (2026-10-19, AD-072). A
                 # reminder was six alarms named « Rappel », which said nothing of it (2026-12-11, AD-126). Called
-                # for a remark too, whatever is written here: the server refuses that call (AD-133)
+                # for a remark too, whatever is written here: the server refuses that call (AD-133). « Un rappel
+                # pour demain matin » had its hour asked three times over: a moment has one (2026-12-16, AD-139)
                 "description": (
                     "Ajouter un nouvel événement à l'agenda. Jamais pour changer un événement déjà dans "
                     "l'agenda : c'est update_event. Aussi pour un rappel à une heure ou un jour (« rappelle-moi "
-                    "demain à 10h que… ») : un appel par date et heure."
+                    "demain à 10h que… », « un rappel demain matin ») : un appel par date et heure. L'heure "
+                    "d'un rappel ne se demande jamais : seulement de quoi, si ce n'est pas dit."
                 ),
                 "parameters": {
                     "type": "object",
@@ -297,11 +306,19 @@ def get_tool_definitions(
                         },
                         "start_datetime": {
                             "type": "string",
-                            "description": "Date et heure au format AAAA-MM-JJ HH:MM (ex: 2026-03-25 14:00)",
+                            "description": (
+                                "Date et heure au format AAAA-MM-JJ HH:MM (ex: 2026-03-25 14:00). Rappel sans heure "
+                                "dite : le moment dit à sa place (« 2026-03-25 matin », « 2026-03-25 soir », midi, "
+                                "après-midi), « week-end » pour « ce week-end », ou la date seule"
+                            ),
                         },
                         "duration_minutes": {
                             "type": "integer",
                             "description": "Durée en minutes. Par défaut: 60",
+                        },
+                        "reminder": {
+                            "type": "boolean",
+                            "description": "true pour un rappel (« rappelle-moi de… »), pas pour un rendez-vous",
                         },
                         "location": location_param,
                     },
@@ -329,7 +346,10 @@ def get_tool_definitions(
                         "location": location_param,
                         "start_datetime": {
                             "type": "string",
-                            "description": "Nouvelles date et heure AAAA-MM-JJ HH:MM, seulement s'il est déplacé",
+                            "description": (
+                                "Nouvelles date et heure AAAA-MM-JJ HH:MM, ou le moment dit (« 2026-03-25 soir »), "
+                                "seulement s'il est déplacé"
+                            ),
                         },
                         "duration_minutes": {
                             "type": "integer",

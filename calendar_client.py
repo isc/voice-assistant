@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from ha_client import fold, words
-from places import DAYS
+from places import DAYS, _date, _relative
 from timer import _format_remaining
 
 try:
@@ -211,15 +211,17 @@ class CalendarClient:
         start_datetime: str,
         duration_minutes: int = 60,
         location: str | None = None,
+        reminder: bool = False,
         made: list[str] | None = None,
     ) -> str:
         """Create a calendar event; its id added to `made`, the conversation's (AD-072).
 
         Args:
             title: Event title.
-            start_datetime: Start in "YYYY-MM-DD HH:MM" format.
+            start_datetime: Start in "YYYY-MM-DD HH:MM" format, or a day and its moment (`_start`).
             duration_minutes: Duration in minutes (default 60).
             location: Where, an address or a place's name (AD-072).
+            reminder: Notified at its start, not before it as the calendar's appointments are (AD-139).
 
         Returns:
             JSON string with confirmation for the LLM.
@@ -227,10 +229,17 @@ class CalendarClient:
         if not self._service:
             return _error("Agenda non disponible")
 
+        now = datetime.now(ZoneInfo(_time_zone()))
         try:
-            start_dt = datetime.strptime(start_datetime, "%Y-%m-%d %H:%M").replace(tzinfo=ZoneInfo(_time_zone()))
+            start_dt = _start(start_datetime, now)
         except ValueError:
             return _error(f"Date/heure invalide: {start_datetime} (format attendu: AAAA-MM-JJ HH:MM)")
+
+        if reminder and start_dt <= now:
+            return _error(
+                f"Rien n'a été fait : {_format_datetime_fr(start_dt)} est déjà passé. Choisis une heure à venir, "
+                "ou demande laquelle"
+            )
 
         end_dt = start_dt + timedelta(minutes=duration_minutes)
 
@@ -241,6 +250,8 @@ class CalendarClient:
         }
         if location:
             event_body["location"] = location
+        if reminder:
+            event_body["reminders"] = {"useDefault": False, "overrides": [{"method": "popup", "minutes": 0}]}
 
         try:
             async with self._lock:
@@ -256,6 +267,7 @@ class CalendarClient:
             "title": created.get("summary", title),
             "start": _format_datetime_fr(start_dt),
             "duration": _format_remaining(duration_minutes * 60),
+            "note": _to_say(start_dt, now),
         }
         if location:
             result["location"] = location
@@ -279,12 +291,10 @@ class CalendarClient:
         « ajoute le lieu à ce rendez-vous » made a second (AD-072). The event is found on its day (_one_event)."""
         if not self._service:
             return _error("Agenda non disponible")
-        tz = ZoneInfo(_time_zone())
+        now = datetime.now(ZoneInfo(_time_zone()))
         try:
-            day = datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=tz)
-            start_dt = (
-                datetime.strptime(start_datetime, "%Y-%m-%d %H:%M").replace(tzinfo=tz) if start_datetime else None
-            )
+            day = datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=now.tzinfo)
+            start_dt = _start(start_datetime, now) if start_datetime else None
         except ValueError:
             return _error(
                 f"Date invalide: {date} {start_datetime or ''} (format attendu: AAAA-MM-JJ, AAAA-MM-JJ HH:MM)"
@@ -300,7 +310,9 @@ class CalendarClient:
             body["location"] = location
         if start_dt or duration_minutes:
             if was := item["start"].get("dateTime"):
-                was = datetime.fromisoformat(was)
+                was = datetime.fromisoformat(was).astimezone(now.tzinfo)
+                if start_dt and _A_DAY.fullmatch(start_datetime.strip()):  # « décale le dentiste à mardi »
+                    start_dt = start_dt.replace(hour=was.hour, minute=was.minute)
                 length = datetime.fromisoformat(item["end"]["dateTime"]) - was  # moved, it keeps it
             elif not start_dt:
                 return _error("Événement sur toute la journée : donner aussi l'heure de début")
@@ -320,7 +332,10 @@ class CalendarClient:
         except Exception as e:
             logger.error(f"Calendar event update failed: {e}")
             return _error("Erreur lors de la modification de l'événement")
-        return json.dumps({"status": "updated", **_format_event(patched)}, ensure_ascii=False)
+        result = {"status": "updated", **_format_event(patched)}
+        if start_datetime:
+            result["note"] = _to_say(start_dt, now)
+        return json.dumps(result, ensure_ascii=False)
 
     def _patch_event(self, event_id: str, body: dict) -> dict:
         """Execute the events.patch API call (runs in thread)."""
@@ -448,6 +463,35 @@ def asks_event(said: str, before: list[dict]) -> bool:
     return wrote or bool(replies and _OFFERS_EVENT.search(fold(replies[-1])))
 
 
+def with_a_reminder(said: str) -> bool:
+    """« Ajoute le dentiste à 10h, avec un rappel »: an appointment, notified ahead as any, and no reminder (AD-139)."""
+    return bool(re.search(r"\bavec (?:un |des )?rappels?\b", fold(said)))
+
+
+# The hour of an event with none said, by its moment of the day, or of a day alone (AD-139)
+_HOURS = {"matin": 8, "midi": 12, "apres-midi": 14, "soir": 19, "week-end": 10, "": 9}
+_A_DAY = re.compile(r"\d{4}-\d\d-\d\d")
+_MOMENT = re.compile(rf"({_A_DAY.pattern})?\s*({'|'.join(_HOURS)})")
+
+
+def _start(said: str, now: datetime) -> datetime:
+    """When an event starts, as the model writes it: « 2026-12-18 10:30 »; or, its hour not said, « 2026-12-18 matin »,
+    « 2026-12-18 », « soir » (today's), « week-end », the first of its days still to come (from its date,
+    « 2026-12-18 week-end » being a Friday). ValueError if it says none of these."""
+    match = _MOMENT.fullmatch(fold(said).strip())
+    if not match or not any(match.groups()):
+        return datetime.strptime(said, "%Y-%m-%d %H:%M").replace(tzinfo=now.tzinfo)
+    date, moment = match.groups()
+    day = datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=now.tzinfo) if date else now
+    start = day.replace(hour=_HOURS[moment], minute=0, second=0, microsecond=0)
+    while moment == "week-end" and (start.weekday() < 5 or start <= now):
+        start += timedelta(days=1)
+    if start <= now and start.date() == now.date():  # « ce soir », said at 20h40: 21h30
+        soon = now + timedelta(hours=1)
+        start = soon.replace(minute=soon.minute // 30 * 30, second=0, microsecond=0)
+    return start
+
+
 _DAY_SAID = re.compile(rf"\b({'|'.join(DAYS)}) (?:(\d{{1,2}})(?:er)?|premier)\b(?! ?h)")  # not « samedi 15 h »
 
 
@@ -459,6 +503,14 @@ def _weekday_slip(said: str, day: datetime) -> str | None:
             date = f"{'1er' if day.day == 1 else day.day} {day.strftime('%B %Y')}"
             return f"Le {date} est un {real}, pas un {weekday} : dis-le dans ta réponse"
     return None
+
+
+def _to_say(start: datetime, now: datetime) -> str:
+    """The day and hour the reply is to say, « demain à 9h »: the hour may be no one's choice but _HOURS', and heard,
+    it can be corrected."""
+    day = _relative(start.date(), now.date()) or _date(start)
+    hour = f"{start.hour}h{start:%M}".removesuffix("00")
+    return f"Dis ce jour et cette heure dans ta réponse : {day} à {hour}"
 
 
 def _format_date_fr(dt: datetime) -> str:

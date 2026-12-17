@@ -71,7 +71,7 @@ from ha_client import (
 )
 from images import find_image
 from photos import UNSEEN, Immich, Slideshow, summary
-from calendar_client import EVENT_WRITES, asks_event
+from calendar_client import EVENT_WRITES, asks_event, with_a_reminder
 from places import address_of, day_said, find_place
 from push import Push
 from recordings import RECORDINGS_DAYS, Recordings
@@ -1660,7 +1660,11 @@ class VoiceAssistantServer:
         """A call as the request said it, dry runs too. A heating set to Confort or Réduit that the request did not
         say is Auto: « allume le chauffage » is its program (AD-071), and gemma drifted to Confort, 10 of 10, as the
         prompt grew (AD-082). A shutter's position that the request, which opens or closes it and says not how far,
-        did not ask is all the way: « au niveau de la table à manger » was 50 %, 10 of 10 (AD-099)."""
+        did not ask is all the way: « au niveau de la table à manger » was 50 %, 10 of 10 (AD-099). An appointment
+        « avec un rappel » is no reminder, which gemma made it 10 of 10 (AD-139)."""
+        if function_name == "create_event" and arguments.get("reminder") and with_a_reminder(self._said or ""):
+            logger.warning(f"An appointment with a reminder, not a reminder: {arguments}")
+            return function_name, {**arguments, "reminder": False}
         if function_name == "set_cover_position" and (whole := self._cover_all_the_way):
             logger.warning(f"Cover position not asked for: {arguments.get('position')}%, {whole} instead")
             return whole, {key: value for key, value in arguments.items() if key != "position"}
@@ -1838,6 +1842,7 @@ class VoiceAssistantServer:
                 start_datetime=arguments.get("start_datetime", ""),
                 duration_minutes=arguments.get("duration_minutes", 60),
                 location=location,
+                reminder=bool(arguments.get("reminder")),
                 made=self.conversation.events,
             )
 
