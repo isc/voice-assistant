@@ -17,6 +17,8 @@ RATE = 16000
 # Kaldi's fbank, as the model was trained on: 25 ms frames every 10 ms, 80 mel bins from 20 Hz
 _FRAME, _SHIFT, _FFT, _BINS, _LOW = 400, 160, 512, 80, 20.0
 _SHORTEST = RATE // 2  # under half a second, no voice to tell
+# Seconds of speech under which no voice is told: the same person's 0.2 s fell under SAME 7 times in 10 (AD-141)
+LEAST_SPEECH = 0.5
 # How alike two recordings' voices are (`alike`): from this up, the same person's
 SAME = 0.4
 

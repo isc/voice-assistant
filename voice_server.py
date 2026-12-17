@@ -78,7 +78,7 @@ from recordings import RECORDINGS_DAYS, Recordings
 from sites import Conversation, Household, Site, Voice, load_households, site_at_address
 from spotify import CONTROLS, Spotify, SpotifyError, SpotifyNotConnected, SpotifySearchError
 from timer import Timer, due_at, saved, seconds_until
-from vad import MAX_SECONDS, WAIT_FOR_FOLLOW_UP, WAIT_FOR_SPEECH, SpeechEnd, Transcribed, quiet_speech
+from vad import FOLLOW_UP_SKIP, MAX_SECONDS, WAIT_FOR_FOLLOW_UP, WAIT_FOR_SPEECH, SpeechEnd, Transcribed, quiet_speech
 from web_ui import write_private
 
 logger = logging.getLogger(__name__)
@@ -668,7 +668,6 @@ class VoiceAssistantServer:
     audio_channel_1 = _voice_attribute("audio_channel_1")
     quiet_mic = _voice_attribute("quiet_mic")
     speech = _voice_attribute("speech")
-    skip_audio_until = _voice_attribute("skip_audio_until")
     is_recording = _voice_attribute("is_recording")
     is_followup = _voice_attribute("is_followup")
     recording_task = _voice_attribute("recording_task")
@@ -1211,9 +1210,8 @@ class VoiceAssistantServer:
 
         self.audio_buffer, self.audio_channel_1, self.quiet_mic = bytearray(), bytearray(), None
         self.is_recording = True
-        self.speech = SpeechEnd()  # a fresh VAD for each recording
-        # In follow-up mode, skip initial audio to avoid picking up TTS echo
-        self.skip_audio_until = time.time() + 0.5 if self.is_followup else 0
+        # A fresh VAD for each recording; a follow-up's first half-second, the reply's echo, not read (AD-141)
+        self.speech = SpeechEnd(FOLLOW_UP_SKIP if self.is_followup else 0)
 
         if api := self.device:
             try:
@@ -1276,7 +1274,7 @@ class VoiceAssistantServer:
             return
 
         self._end_recording()
-        audio_data = bytes(self.audio_buffer)
+        audio_data = self.speech.request(self.audio_buffer)
         logger.info(f"Recording stopped ({reason}): {len(audio_data)} bytes")
 
         try:
@@ -1311,12 +1309,12 @@ class VoiceAssistantServer:
                 logger.info("Run stopped by the device - request dropped")
             return
 
-        if self.is_recording and len(self.audio_buffer) > 0:
-            logger.info(f"Complete audio received: {len(self.audio_buffer)} bytes")
+        if self.is_recording and (audio := self.speech.request(self.audio_buffer)):
+            logger.info(f"Complete audio received: {len(audio)} bytes")
             self._end_recording()
 
             if api := self.device:
-                await self.process_voice_pipeline(api, bytes(self.audio_buffer))
+                await self.process_voice_pipeline(api, audio)
         else:
             logger.info("No audio to process")
 
@@ -1365,10 +1363,6 @@ class VoiceAssistantServer:
         do not: it is kept beside the recording, to tell how it fares when the first one sticks low (AD-113)."""
         self.site = site  # the pipeline may run from this task, once the VAD hears the end
         if self.is_recording:
-            # Skip early audio in follow-up mode to avoid TTS echo
-            if self.skip_audio_until and time.time() < self.skip_audio_until:
-                return
-
             self.audio_buffer.extend(audio_bytes)
             self.audio_channel_1.extend(data2 or b"")
 
@@ -1385,7 +1379,7 @@ class VoiceAssistantServer:
         speech = self.speech  # this recording's, should another start meanwhile
         if speech.ended or not speech.read(self.audio_buffer):
             return  # still speaking, or its end being heard out from an earlier chunk
-        finished = await speech.finished(bytes(self.audio_buffer), self.transcribe_heard)
+        finished = await speech.finished(self.audio_buffer, self.transcribe_heard)
         if finished and speech is self.speech and self.is_recording and (api := self.device):
             await self.stop_recording(api, "VAD silence")
 
@@ -1460,7 +1454,7 @@ class VoiceAssistantServer:
             # 2. LLM, « Un petit instant. » if it takes long. A follow-up's voice is heard first, ~35 ms, for the
             # model to be told of another; a wake word's, the conversation's, while it answers (AD-134)
             t0 = time.time()
-            heard = asyncio.create_task(self._hear_voice(audio_bytes, self.is_followup))
+            heard = asyncio.create_task(self._hear_voice(audio_bytes, self.speech.spoken, self.is_followup))
             if self.is_followup and (alike := await heard) is not None:
                 entry["voice"] = alike
                 self._other_voice = alike < voiceprint.SAME
@@ -1547,12 +1541,16 @@ class VoiceAssistantServer:
             or site.voice.busy
         )
 
-    async def _hear_voice(self, audio: bytes, follow_up: bool) -> Optional[float]:
+    async def _hear_voice(self, audio: bytes, spoken: float, follow_up: bool) -> Optional[float]:
         """A satellite's request heard as a voice, for its conversation (`Conversation.heard`, AD-134): how alike a
-        follow-up's and the request's are, None when unknown. Never fails a request: an error leaves it unknown."""
+        follow-up's and the request's are, None when unknown. A word, under `voiceprint.LEAST_SPEECH` seconds `spoken`,
+        tells no voice: the same person's came out another 7 times in 10 (AD-141). Never fails a request: an error
+        leaves it unknown."""
         conversation = self.conversation
         try:
-            voice = await asyncio.to_thread(self.voiceprints.embed, audio)
+            voice = None
+            if spoken >= voiceprint.LEAST_SPEECH:
+                voice = await asyncio.to_thread(self.voiceprints.embed, audio)
         except Exception:
             logger.exception("Voice not told")
             return None

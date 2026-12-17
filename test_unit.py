@@ -67,7 +67,7 @@ import review.nightly as nightly
 from review.nightly import UNSTABLE, compare, failure, new_turns, scores_of
 import sites
 from sites import load_households, site_at_address
-from vad import FRAME_BYTES, SpeechEnd, level, quiet_speech
+from vad import FOLLOW_UP_SKIP, FRAME_BYTES, SpeechEnd, level, quiet_speech
 import voiceprint
 from web_ui import (
     KEY_COOKIE, access_control, cross_site_guard, from_this_machine, is_trusted_client, setup_routes
@@ -5369,9 +5369,11 @@ class TestFollowUp(unittest.IsolatedAsyncioTestCase):
         await server._announce(api, "http://x/tts/a.flac", "C'est fait.", follow_up=True)
         await server.handle_voice_assistant_start(server.site, "", 1, None, "Okay Nabu")
         self.assertTrue(server.is_followup)
+        self.assertEqual(server.speech.skip, FOLLOW_UP_SKIP)  # the reply's echo (AD-141)
         server._end_recording()
         await server.handle_voice_assistant_start(server.site, "", 1, None, "Okay Nabu")
         self.assertFalse(server.is_followup)  # the next wake word, not a follow-up
+        self.assertEqual(server.speech.skip, 0)
 
     async def test_a_start_with_no_wake_word_and_no_reply_before_is_a_request(self):
         """The Voice PE's button starts a run without a wake word: on 2026-11-19 at 18:25:02, five hours after the
@@ -5465,7 +5467,7 @@ class TestVADFrames(unittest.IsolatedAsyncioTestCase):
     async def test_a_frame_may_span_chunks(self):
         """ESPHome 2026.6 sends chunks of no fixed size: a 32 ms frame may arrive in two."""
         server = make_server()
-        server.is_recording, server.skip_audio_until, server.audio_buffer = True, 0, bytearray()
+        server.is_recording, server.audio_buffer = True, bytearray()
         server.speech = SpeechEnd()
         server.speech.vad = MagicMock()
         server.speech.vad.process.return_value = 0.9
@@ -5475,9 +5477,9 @@ class TestVADFrames(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(server.speech.heard)
 
     @staticmethod
-    def scored(scores: list[float]) -> SpeechEnd:
+    def scored(scores: list[float], skip: int = 0) -> SpeechEnd:
         """A SpeechEnd whose VAD scores its frames so, in turn."""
-        speech = SpeechEnd()
+        speech = SpeechEnd(skip)
         speech.vad = MagicMock()
         speech.vad.process.side_effect = scores
         return speech
@@ -5550,11 +5552,39 @@ class TestVADFrames(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(speech.transcribed, ("Allume la cuisine.", 0.07))
         self.assertTrue(await self.scored([]).finished(b"", AsyncMock(return_value=None)))  # Parakeet failed
 
+    async def test_an_answer_said_at_once_keeps_the_follow_ups_first_half_second(self):
+        """2026-12-16 at 09:42, « À quelle heure souhaites-tu que je te rappelle… ? »: Ivan's answer, said at once, was
+        all in the half-second a follow-up does not read for the reply's echo but its last 0.2 s, which Parakeet wrote
+        « Yeah. ». Speech under way where the VAD starts reading began in it: the request starts there (AD-141)."""
+        skipped = b"\x01" * FOLLOW_UP_SKIP
+        for scores, start in (
+            ([0.9] * 4 + [0.2] * 31, 0),  # speech from the first frame read
+            ([0.2] + [0.9] * 4 + [0.2] * 31, 0),  # Silero's state starting fresh
+            ([0.2] * 3 + [0.9] * 4 + [0.2] * 31, FOLLOW_UP_SKIP),  # an answer begun after it
+        ):
+            with self.subTest(scores=scores[:4]):
+                audio = skipped + b"\x02" * FRAME_BYTES * len(scores)
+                server = make_server()
+                server.is_recording = True
+                server.devices[server.site.name] = MagicMock()
+                server.speech = self.scored(scores, FOLLOW_UP_SKIP)
+                server.stt = MagicMock(transcribe=AsyncMock(return_value="Huit heures."))
+                server.process_voice_pipeline = AsyncMock()
+                for chunk in range(0, len(audio), 700):
+                    await server.handle_voice_assistant_audio(server.site, audio[chunk : chunk + 700])
+                self.assertEqual(server.speech.vad.process.call_count, len(scores))  # the half-second not read
+                self.assertEqual(server.stt.transcribe.await_args.args[0], audio[start:])
+                self.assertEqual(server.process_voice_pipeline.await_args.args[1], audio[start:])
+        audio = skipped + bytes(FRAME_BYTES * 35)
+        speech = self.scored([0.9] * 2 + [0.2] * 33, FOLLOW_UP_SKIP)  # a click, no speech
+        speech.read(audio)
+        self.assertEqual(speech.request(audio), audio[FOLLOW_UP_SKIP:])
+
     async def test_the_satellite_listens_on_after_unfinished_speech(self):
         """« Je t'explique, il s'agit de… » was cut after a second of silence, Ivan looking for a name (2026-11-23).
         Transcribed at each end of speech: the pipeline gets the last transcript, not a third run of Parakeet."""
         server = make_server()
-        server.is_recording, server.skip_audio_until, server.audio_buffer = True, 0, bytearray()
+        server.is_recording, server.audio_buffer = True, bytearray()
         server.devices[server.site.name] = MagicMock()
         server.speech = self.scored([0.9] * 4 + [0.2] * 41 + [0.9] * 4 + [0.2] * 31)
         said = ["Je t'explique, il s'agit de", "Je t'explique, il s'agit de Asaf Avidan."]
@@ -5598,7 +5628,7 @@ def satellite_server(test: unittest.TestCase, transcript: str, heard: bool = Tru
     server.stt = MagicMock(transcribe=AsyncMock(return_value=transcript))
     server.process_with_llm = AsyncMock()
     server.text_to_speech = AsyncMock()
-    server.speech = MagicMock(heard=heard, transcribed=None)
+    server.speech = MagicMock(heard=heard, transcribed=None, spoken=2.0, request=bytes)
     server.is_followup = follow_up
     return server
 
@@ -5707,6 +5737,16 @@ class TestOtherVoice(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(voiceprints.embed(bytes(8000)))
         voiceprints.session.run.assert_not_called()
 
+    async def test_no_voice_told_on_a_word(self):
+        """« Yeah. », the last 0.2 s of Ivan's answer, was 0.36 like his request: told another voice, left unanswered
+        (2026-12-16, AD-141)."""
+        server = make_server()
+        server.conversation.voiceprint = self.IVAN
+        server.voiceprints.embed = MagicMock(return_value=self.EMILIE)
+        self.assertIsNone(await server._hear_voice(bytes(40000), 0.22, follow_up=True))
+        server.voiceprints.embed.assert_not_called()
+        self.assertEqual(await server._hear_voice(bytes(40000), 0.5, follow_up=True), 0.2)
+
     def test_the_request_after_a_wake_word_gives_the_conversation_its_voice(self):
         conversation = sites.Conversation()
         self.assertIsNone(conversation.heard(self.IVAN, follow_up=False))
@@ -5732,7 +5772,7 @@ class TestOtherVoice(unittest.IsolatedAsyncioTestCase):
         server.conversation.voiceprint = self.IVAN
         server.voiceprints.embed = MagicMock(side_effect=RuntimeError("onnx"))
         with self.assertLogs(level="ERROR"):
-            self.assertIsNone(await server._hear_voice(b"", follow_up=True))
+            self.assertIsNone(await server._hear_voice(b"", 2.0, follow_up=True))
         self.assertIs(server.conversation.voiceprint, self.IVAN)
 
     async def ask(self, server, reply: dict):
@@ -7336,6 +7376,9 @@ class FakeSpeech:
     async def finished(self, recording, transcribe):
         self.transcribed = await transcribe(recording)
         return True
+
+    def request(self, recording):
+        return bytes(recording)
 
 
 class TestWebApp(unittest.IsolatedAsyncioTestCase):

@@ -125,7 +125,6 @@ class Voice:
     audio_channel_1: bytearray = field(default_factory=bytearray)  # the other microphone, its wake word's (AD-113)
     quiet_mic: Optional[int] = None  # the level of speech too quiet for the VAD (AD-113)
     speech: Optional[Any] = None  # vad.SpeechEnd, a fresh one for each recording
-    skip_audio_until: float = 0
     recording_task: Optional[asyncio.Task] = None
     thinking_since: float = 0.0  # when the satellite was last sent STT_VAD_END (monotonic)
     ducked: Optional[dict[str, float]] = None  # the speakers turned down while it is heard: their own volumes (AD-049)

@@ -23,7 +23,7 @@ from photos import SIZES
 from sites import Household, Site, is_another_s_box, site_at_address
 from spotify import CONTROLS
 from timer import due_at
-from vad import MAX_SECONDS, WAIT_FOR_FOLLOW_UP, WAIT_FOR_SPEECH, SpeechEnd, Transcribed, level
+from vad import MAX_SECONDS, SECOND, WAIT_FOR_FOLLOW_UP, WAIT_FOR_SPEECH, SpeechEnd, Transcribed, level
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +63,7 @@ KEY_COOKIE = "assistant_key"
 # The names browsers reach this server by, besides IP addresses and MagicDNS's (*.ts.net, Funnel's too)
 _OUR_NAMES = {"localhost", socket.gethostname().split(".")[0].lower()}
 # What the app's microphone sends: 16 kHz 16-bit mono, as long as the satellite's at most
-_MAX_RECORDING = int(MAX_SECONDS) * 16000 * 2
+_MAX_RECORDING = int(MAX_SECONDS) * SECOND
 
 
 def _address(remote: str | None):
@@ -261,7 +261,7 @@ async def _listen(
             first = first or loop.time() - start
             heard = speech.heard
             recording.extend(message.data)
-            if speech.read(recording) and not held and await speech.finished(bytes(recording), transcribe):
+            if speech.read(recording) and not held and await speech.finished(recording, transcribe):
                 ended = "silence"
                 break
             if speech.heard and not heard:
@@ -277,10 +277,10 @@ async def _listen(
     # frame speech, often several in a row (2026-12-16): what the recording was, without its voice (AD-138)
     log = logger.info if speech.heard or follow_up else logger.warning  # a follow-up nobody spoke in ends so
     log(
-        f"App recording: {len(recording) / 32000:.1f} s, first audio after {first or 0:.1f} s, ended by {ended}, "
+        f"App recording: {len(recording) / SECOND:.1f} s, first audio after {first or 0:.1f} s, ended by {ended}, "
         f"level {level(bytes(recording))}{'' if speech.heard else ', no speech'}"
     )
-    return bytes(recording), speech.heard, speech.transcribed
+    return speech.request(recording), speech.heard, speech.transcribed
 
 
 def _client(params) -> Optional[str]:

@@ -14,7 +14,7 @@ paths:
 
 - `stt.py`: Parakeet TDT 0.6B v3 through onnx-asr, on CUDA, its preprocessor too (AD-123)
 - `tts.py`: Phonon 40M French (Gradium), voice Noémie, on the CPU (AD-103): 48 kHz mono FLAC through ffmpeg (the Voice PE decodes no WAV), streamed to the satellite while it is made (`/tts/stream/`, AD-104), a file for the web app. The model, gated on Hugging Face, downloads once into its cache
-- `voiceprint.py`: 3D-Speaker's CAM++ (28 MB, Apache-2.0, downloaded once into Hugging Face's cache), on the CPU, ~35 ms for 4 s: a recording's voice as a vector, its Kaldi filterbank made in NumPy; two recordings' vectors alike under 0.4 are two people (AD-134). Without the model, no voice is told and nothing else changes
+- `voiceprint.py`: 3D-Speaker's CAM++ (28 MB, Apache-2.0, downloaded once into Hugging Face's cache), on the CPU, ~35 ms for 4 s: a recording's voice as a vector, its Kaldi filterbank made in NumPy; two recordings' vectors alike under 0.4 are two people (AD-134), told only from 0.5 s of speech (AD-141). Without the model, no voice is told and nothing else changes
 - `onnx_gpu.py`: ONNX Runtime on the GPU shared with Ollama: one thread for the STT's runs, CUDA arenas that give their memory back after each run (AD-053), the CPU when CUDA fails (AD-055)
 - `requirements.txt` / `constraints.txt`: The dependencies, the STT's `onnxruntime-gpu` and CUDA 13 libraries included, never the CPU `onnxruntime` (AD-122); the versions charras runs
 

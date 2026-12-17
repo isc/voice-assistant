@@ -10,7 +10,8 @@ from silero_vad_lite import SileroVAD
 
 logger = logging.getLogger(__name__)
 
-FRAME_BYTES = 512 * 2  # 32 ms at 16 kHz, int16
+SECOND = 16000 * 2  # bytes of a second at 16 kHz, int16
+FRAME_BYTES = 512 * 2  # 32 ms
 # How long a request is listened to: for speech to start after a wake word or a tap, after a reply
 # (the follow-up), and in all
 WAIT_FOR_SPEECH = 8.0  # a false wake kept the mic open 30 s, recording the room
@@ -23,6 +24,10 @@ _MIN_SPEECH_FRAMES = 4
 _SILENCE_FRAMES = 31  # ~1 s of silence after speech ends the request
 # ~3 s when what was said so far stops mid-sentence: a pause to find a name (AD-116)
 _UNFINISHED_SILENCE_FRAMES = 94
+# A follow-up's first half-second is not read for speech: the reply's echo (AD-026). Speech whose first frame comes
+# within ~0.1 s after it (Silero's state starts fresh) was under way in it: the request starts there (AD-141)
+FOLLOW_UP_SKIP = SECOND // 2
+_UNDER_WAY = 3 * FRAME_BYTES
 # Words no French sentence ends on. 5 of the 299 transcripts of 2026-10-11 to 2026-11-23 end on one or on « … », all
 # five cut so: « J'ai pas envie de », « Et donc tu vois, il y a un L à la... », « Aucune avant. Mais... », « Je
 # t'explique où il s'agit de », « Alors après peut-être que c'était à cause du ». Not « un » nor « une » (« tu en
@@ -71,11 +76,13 @@ def unfinished(transcript: Optional[str]) -> bool:
 class SpeechEnd:
     """Reads a 16 kHz 16-bit mono recording as it grows: has someone spoken, and stopped?"""
 
-    def __init__(self):
+    def __init__(self, skip: int = 0):
         # Silero's state carries from one window to the next, and has no reset: kept from the
         # previous request, it scored a clear request 0.26 instead of 0.99 (red LED)
         self.vad = SileroVAD(16000)
-        self.offset = 0  # bytes of the recording read
+        self.skip = skip  # bytes at the recording's start not read
+        self.offset = skip  # bytes of the recording read
+        self.began: Optional[int] = None  # where the burst's first speech frame is
         self.speech_frames = 0  # in the burst
         self.silent_frames = 0  # in a row, since the burst's last speech frame
         self.silence = _SILENCE_FRAMES  # silent frames that end it
@@ -83,10 +90,21 @@ class SpeechEnd:
         self.transcribed: Optional[Transcribed] = None  # at the end of speech, the request finished (AD-116)
         self._cut: Optional[Transcribed] = None  # what was said, stopping mid-sentence, until more is said
 
+    def request(self, recording: bytes | bytearray) -> bytes:
+        """The recording as the request: without the part not read (`skip`), unless speech heard was under way in it
+        (AD-141)."""
+        under_way = self.heard and self.began < self.skip + _UNDER_WAY
+        return bytes(recording[0 if under_way else self.skip :])
+
     @property
     def heard(self) -> bool:
         """Speech: a burst of at least _MIN_SPEECH_FRAMES."""
         return self.speech_frames >= _MIN_SPEECH_FRAMES
+
+    @property
+    def spoken(self) -> float:
+        """Seconds of speech read in the burst."""
+        return self.speech_frames * FRAME_BYTES / SECOND
 
     def read(self, recording: bytes | bytearray) -> bool:
         """Read the recording's new frames; True once speech has ended.
@@ -102,6 +120,8 @@ class SpeechEnd:
                 logger.debug(f"VAD error: {e}")
                 continue
             if is_speech:
+                if not self.speech_frames:
+                    self.began = self.offset - FRAME_BYTES
                 self.silent_frames, self.silence, self._cut = 0, _SILENCE_FRAMES, None
                 self.speech_frames += 1
                 if self.speech_frames == _MIN_SPEECH_FRAMES:
@@ -117,11 +137,13 @@ class SpeechEnd:
                         self.speech_frames = self.silent_frames = 0
         return self.ended
 
-    async def finished(self, recording: bytes, transcribe: Callable[[bytes], Awaitable[Optional[Transcribed]]]) -> bool:
+    async def finished(
+        self, recording: bytes | bytearray, transcribe: Callable[[bytes], Awaitable[Optional[Transcribed]]]
+    ) -> bool:
         """At the end of speech, whether the request is: its transcript (`transcribe`, None if that failed) does not
         stop mid-sentence, or this pause has been listened through already; then kept in `transcribed`. Otherwise
         read on, ~3 s of silence ending it (AD-116). A pause nobody spoke after is not transcribed again."""
-        transcribed = self._cut or await transcribe(recording)
+        transcribed = self._cut or await transcribe(self.request(recording))
         if transcribed and unfinished(transcribed[0]) and self.silence != _UNFINISHED_SILENCE_FRAMES:
             logger.info(f'Unfinished, listening on: "{transcribed[0]}"')
             self.silence, self.ended, self._cut = _UNFINISHED_SILENCE_FRAMES, False, transcribed
