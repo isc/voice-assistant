@@ -2664,11 +2664,15 @@ class TestPhotos(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary([at("2020-08-05", "Sarzeau")]), "prises le 5 août 2020, à Sarzeau")
         self.assertEqual(summary([at("2020-08-05"), at("2020-08-09")]), "prises en août 2020")
         self.assertEqual(summary([at("2013-07-30", "Binic"), at("2020-08-05", "Sarzeau")]), "prises de 2013 à 2020, à Binic, Sarzeau")
+        # By what they show, the closest first, whatever their dates, and not said to show it (AD-140)
+        self.assertEqual(summary([at("2020-08-05"), at("2013-07-30"), at("2016-01-01")], "plage"),
+                         f"prises de 2013 à 2020, les plus ressemblantes à « plage » d'abord{photos.UNSEEN}")
 
-    async def test_what_they_show_by_smart_search_in_the_order_taken(self):
+    async def test_what_they_show_by_smart_search_the_closest_first(self):
+        """Not in the order taken: the photo asked for came 16th of 20, after two minutes (AD-140)."""
         found = await self.immich.find(query="plage", when="de 2013 à 2020")
-        self.assertEqual([p.id for p in found], ["s2", "s1"])
-        self.assertEqual(found[0].caption, "30 juillet 2013 · Binic")
+        self.assertEqual([p.id for p in found], ["s1", "s2"])
+        self.assertEqual(found[0].caption, "5 août 2020 · Sarzeau")
         [body] = self.immich.searched()
         self.assertEqual((body["query"], body["language"], body["type"]), ("plage", "fr", "IMAGE"))
         # Until the end of its last day
@@ -2679,9 +2683,10 @@ class TestPhotos(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.startswith("Aucune photo : période non comprise, « les vacances »"), result)
         self.assertEqual(self.immich.searched(), [])
 
-    async def test_no_description_draws_at_random(self):
+    async def test_no_description_draws_at_random_in_the_order_taken(self):
+        self.immich.drawn = [asset("r1", "2023-07-23", "Mimizan"), asset("r2", "2019-07-23", "Mimizan")]
         found = await self.immich.find(place="Mimizan")
-        self.assertEqual([p.id for p in found], ["r1"])
+        self.assertEqual([p.id for p in found], ["r2", "r1"])
         self.assertEqual(self.immich.searched(), [{"type": "IMAGE", "withExif": True, "city": "Mimizan", "size": photos.COUNT}])
         self.nominatim.assert_not_awaited()  # Immich's own name
 
@@ -2840,11 +2845,13 @@ class TestShowPhotos(unittest.IsolatedAsyncioTestCase):
     async def test_the_app_shows_them_itself(self):
         call, result = await self.run_call("show_photos", {"query": "plage"})
         # Where they are, and the screen that shows them when named (AD-114)
-        self.assertEqual(result, "2 photos prises de 2013 à 2020, à Binic, Sarzeau, affichées sur l'écran de ce téléphone, "
-                                 "dans l'application (celui de la maison seulement si on le nomme)")
-        self.assertEqual(result.shown, "2 photos prises de 2013 à 2020, à Binic, Sarzeau, affichées sur l'écran de ce "
-                                       "téléphone, dans l'application")  # what a shortcut shows (AD-120)
-        self.assertEqual(call["photos"][0], {"url": "api/photos/s2", "caption": "30 juillet 2013 · Binic"})
+        self.assertEqual(result, "Photos affichées sur l'écran de ce téléphone, dans l'application (celui de la maison "
+                                 "seulement si on le nomme) : 2, prises de 2013 à 2020, à Sarzeau, Binic, les plus "
+                                 "ressemblantes à « plage » d'abord (tu ne les vois pas : dis seulement que ce sont les "
+                                 "plus ressemblantes)")
+        self.assertEqual(result.shown, "Photos affichées sur l'écran de ce téléphone, dans l'application : 2, prises de 2013 "
+                                       "à 2020, à Sarzeau, Binic, les plus ressemblantes à « plage » d'abord")  # what a shortcut shows (AD-120)
+        self.assertEqual(call["photos"][0], {"url": "api/photos/s1", "caption": "5 août 2020 · Sarzeau"})
         self.assertEqual(self.casts(), [])
         # « d'autres »: none of those
         _, result = await self.run_call("show_photos", {"query": "plage"})
@@ -2863,14 +2870,16 @@ class TestShowPhotos(unittest.IsolatedAsyncioTestCase):
         """Those the app shows, not others (AD-114); then « d'autres » there: others, as ever."""
         call, result = await self.screen_after_app({"query": "plage"})
         self.assertTrue(result.startswith("Diaporama de 2 photos sur Google Home"), result)
-        self.assertEqual(call["photos"][0]["url"], "api/photos/s2")
+        self.assertEqual(call["photos"][0]["url"], "api/photos/s1")
         _, result = await self.run_call("show_photos", {"query": "plage", "room": "Google Home"})
         self.assertEqual(result, "Aucune photo trouvée")
 
     async def test_the_app_shows_go_to_the_screen_by_no_search(self):
         call, result = await self.screen_after_app({})
         self.assertTrue(result.startswith("Diaporama de 2 photos sur Google Home"), result)
-        self.assertEqual(call["photos"][0]["url"], "api/photos/s2")
+        self.assertIn("les plus ressemblantes à « plage » d'abord", result)  # the app's search
+        self.assertNotIn(photos.UNSEEN, result.shown)
+        self.assertEqual(call["photos"][0]["url"], "api/photos/s1")
 
     async def test_another_search_on_the_screen_is_searched(self):
         await self.screen_after_app({"query": "neige"})
@@ -2885,15 +2894,15 @@ class TestShowPhotos(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(screen, "media_player.google_home")
         # Under /tts/, which the Paris relay forwards, by a token that names its photo
         token = re.fullmatch(r"http://192\.168\.1\.189:8889/tts/photos/([\w-]+)\.jpg", cast["media_content_id"])[1]
-        self.assertEqual(self.server.immich.asset_of(token), "s2")
-        self.assertEqual(cast["extra"], {"metadata": {"metadataType": 4, "title": "30 juillet 2013 · Binic"}})
+        self.assertEqual(self.server.immich.asset_of(token), "s1")
+        self.assertEqual(cast["extra"], {"metadata": {"metadataType": 4, "title": "5 août 2020 · Sarzeau"}})
 
         # « Hey Google » took the screen: nothing more cast there
         self.client.get_entity_state = AsyncMock(return_value={"attributes": {"media_content_id": "http://youtube"}})
         self.assertIsNone(await self.server._cast_photo(self.server.site, screen, self.server.site.slideshow.photos[1], cast["media_content_id"]))
         self.client.get_entity_state = AsyncMock(return_value={"attributes": {"media_content_id": cast["media_content_id"]}})
         _, result = await self.run_call("slideshow", {"action": "next"}, browser=None)
-        self.assertEqual(result, "Photo 2 sur 2 : 5 août 2020 · Sarzeau")
+        self.assertEqual(result, "Photo 2 sur 2 : 30 juillet 2013 · Binic")
         _, result = await self.run_call("slideshow", {"action": "next"}, browser=None)
         self.assertEqual(result, "Aucune photo après celle-ci")
         _, result = await self.run_call("slideshow", {"action": "stop"}, browser=None)

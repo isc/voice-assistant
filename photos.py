@@ -162,9 +162,16 @@ def _day(when: datetime) -> str:
     return f"{date_words(when.date())} {when.year}"
 
 
-def summary(photos: list[Photo]) -> str:
-    """When and where, for the model to say: « prises de 2013 à 2020, à Binic, Sarzeau, Mimizan »."""
-    first, last = photos[0].taken, photos[-1].taken
+# After a search's photos, for the model alone (AD-120): the search always finds some and gives no score, and whatever
+# it was told of that, the model said over them that it had found none, or Zoé brushing her teeth (AD-140)
+UNSEEN = " (tu ne les vois pas : dis seulement que ce sont les plus ressemblantes)"
+
+
+def summary(photos: list[Photo], query: str = "") -> str:
+    """When and where, for the model to say: « prises de 2013 à 2020, à Binic, Sarzeau, Mimizan »; found by what they
+    show, that they are the closest to it."""
+    taken = [p.taken for p in photos]
+    first, last = min(taken), max(taken)
     if first.date() == last.date():
         when = f"le {_day(first)}"
     elif (first.year, first.month) == (last.year, last.month):
@@ -174,7 +181,8 @@ def summary(photos: list[Photo]) -> str:
     else:
         when = f"de {first.year} à {last.year}"
     cities = [city for city, _ in Counter(p.city for p in photos if p.city).most_common(3)]
-    return f"prises {when}" + (f", à {', '.join(cities)}" if cities else "")
+    closest = f", les plus ressemblantes à « {query} » d'abord{UNSEEN}" if query else ""
+    return f"prises {when}" + (f", à {', '.join(cities)}" if cities else "") + closest
 
 
 def _named(places: dict[tuple[str, str], set[str]], names: Iterable[str]) -> list[tuple[str, str]]:
@@ -215,8 +223,9 @@ class Immich:
         when: str = "",
         exclude: Collection[str] = (),
     ) -> list[Photo] | str:
-        """Photos for a request, COUNT at most, in the order they were taken: the most like `query` (Immich's smart
-        search, multilingual), else drawn at random. Or why there are none, in French for the model."""
+        """Photos for a request, COUNT at most: the most like `query` (Immich's smart search, multilingual), the
+        closest first, else drawn at random, in the order they were taken. Or why there are none, in French for the
+        model."""
         criteria: dict = {"type": "IMAGE", "withExif": True}
         if when:
             if not (days := period(when, date.today())):
@@ -246,7 +255,9 @@ class Immich:
             random.shuffle(assets)  # each place's draw mixed with the others'
         photos = list({a["id"]: Photo.of(a) for a in assets if a["id"] not in exclude}.values())[:COUNT]
         logger.info(f"Immich: {len(photos)} photos for {query=} {people=} {place=} {when=} in {where}")
-        return sorted(photos, key=lambda p: p.taken) or "Aucune photo trouvée"
+        if not query:
+            photos.sort(key=lambda p: p.taken)
+        return photos or "Aucune photo trouvée"
 
     async def _search(self, session: aiohttp.ClientSession, query: str, criteria: dict, size: int) -> list[dict]:
         if query:

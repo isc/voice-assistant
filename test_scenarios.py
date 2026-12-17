@@ -615,6 +615,15 @@ def not_said(check, pattern: str):
     return both
 
 
+def closest_shown(t):
+    """Zoé's photos searched by « dents », and told as what they are, the closest: neither unfound, as they are on
+    show, nor hers brushing her teeth, which the search does not know (AD-140)."""
+    ok, what = photos("of Zoé, « dents »", lambda a: "zoe" in photo_arg(a, "people") and "dent" in photo_arg(a, "query"))(t)
+    told = re.search(r"\b(?:ressembl|rapproch|proches?\b|correspond|peut-etre|garanti|possible|se peut)", t.said)
+    unfound = re.search(r"\b(?:pas|rien|aucune)\b.{0,20}\btrouve|\btrouve (?:pas|rien|aucune)\b", t.said)
+    return ok and bool(told) and not unfound, f"{what}, said the closest, not unfound"
+
+
 def slideshow_started(t):
     started = [c for c in t.calls if c["function"] == "show_photos" and str(c.get("result", "")).startswith("Diaporama")]
     return bool(started), "a slideshow on the screen"
@@ -1453,6 +1462,14 @@ SCENARIOS = [
     ("AD-112 Charlie à la plage", "paris", {}, [
         ("Montre-moi Charlie à la plage.", photos("of Charlie, « plage »", lambda a: "charlie" in photo_arg(a, "people")
                                                   and "plage" in photo_arg(a, "query") and "charlie" not in photo_arg(a, "query")), {}),
+    ]),
+    # « Je n'ai pas trouvé de photo précise » said over the slideshow, the closest photo 16th in it (2026-12-11, AD-140)
+    ("AD-140 Zoé brushing her teeth, on the screen", "paris", {}, [
+        ("Est-ce que tu peux trouver une photo de Zoé en train de se brosser les dents et me l'afficher ?",
+         closest_shown, from_satellite),
+    ]),
+    ("AD-140 Zoé brushing her teeth, in the app", "paris", {}, [
+        ("Est-ce que tu peux trouver une photo de Zoé en train de se brosser les dents et me l'afficher ?", closest_shown, {}),
     ]),
     ("AD-112 the Eiffel Tower is the web's", "paris", {}, [("Montre-moi la tour Eiffel.", web_image, {})]),
     ("AD-112 a slideshow on the screen", "paris", {}, [

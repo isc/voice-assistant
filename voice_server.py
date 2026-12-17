@@ -70,7 +70,7 @@ from ha_client import (
     words,
 )
 from images import find_image
-from photos import Immich, Slideshow, summary
+from photos import UNSEEN, Immich, Slideshow, summary
 from calendar_client import EVENT_WRITES, asks_event
 from places import address_of, day_said, find_place
 from push import Push
@@ -116,9 +116,9 @@ _ONLY_NAMED = " (celui de la maison seulement si on le nomme)"
 IN_APP = f"sur l'écran de ce téléphone, dans l'application{_ONLY_NAMED}"
 
 
-def _in_app(text: str) -> ToolResult:
-    """A result saying where IN_APP the app shows a picture, the screen's reminder the model's alone (AD-120)."""
-    return ToolResult(text, text.replace(_ONLY_NAMED, ""))
+def _pictures_shown(text: str) -> ToolResult:
+    """The result of pictures shown, its reminders the model's alone (AD-120)."""
+    return ToolResult(text, text.replace(_ONLY_NAMED, "").replace(UNSEEN, ""))
 
 
 # What these read changes: in a conversation that holds one's result, the model is told to read again. Asked again, the
@@ -2693,7 +2693,7 @@ class VoiceAssistantServer:
             # monde » over a photo titled « Nepal (11) - 26Sep10, Bardia (Nepal) », a field
             shown = f"une photo trouvée par mots-clés, titrée « {picture.caption} »"
         if not screen:
-            return _in_app(f"Image affichée {IN_APP} : {shown}")
+            return _pictures_shown(f"Image affichée {IN_APP} : {shown}")
         await self._media_play_url(("ha", screen), picture.url, picture.content_type)
         return f"Image affichée sur {self.ha_client.entities[screen]['friendly_name']} : {shown}"
 
@@ -2710,7 +2710,7 @@ class VoiceAssistantServer:
             search["people"] = [search["people"]]
         if screen and (shown := conversation.app_photos) and search in ({}, shown[0]):
             # « Affiche-les sur le Google Home »: those the app shows, not others (AD-114)
-            photos = shown[1]
+            search, photos = shown
         else:
             photos = await self.immich.find(
                 **{"query": "", "people": [], "place": "", "when": "", **search}, exclude=conversation.shown_images
@@ -2719,15 +2719,17 @@ class VoiceAssistantServer:
                 return photos
             conversation.shown_images.update(photo.id for photo in photos)
         conversation.app_photos = None if screen else (search, photos)
+        said = summary(photos, search.get("query", ""))
         # The app asks api/photos/<id>?size=thumbnail for the strip
         call["photos"] = [{"url": f"api/photos/{photo.id}", "caption": photo.caption} for photo in photos]
         if not screen:
-            return _in_app(f"{len(photos)} photos {summary(photos)}, affichées {IN_APP}")
+            # That they are shown comes first: told after how many, the model said it had found none 16 times of 50 (AD-140)
+            return _pictures_shown(f"Photos affichées {IN_APP} : {len(photos)}, {said}")
         self._take_over(("ha", screen))
         site = self.site
         stop = partial(self._media_command, ("ha", screen), MediaPlayerCommand.STOP, "media_stop", site)
         site.slideshow = Slideshow(screen, photos, partial(self._cast_photo, site, screen), stop)
-        return f"Diaporama de {len(photos)} photos sur {self._speaker_name(('ha', screen))}, {summary(photos)}"
+        return _pictures_shown(f"Diaporama de {len(photos)} photos sur {self._speaker_name(('ha', screen))}, {said}")
 
     async def _cast_photo(self, site: Site, screen: str, photo, shown: Optional[str]) -> Optional[str]:
         """A photo of a slideshow on its screen, by a URL its LAN may fetch for an hour, with its date and place; the
