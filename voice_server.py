@@ -3555,6 +3555,10 @@ class VoiceAssistantServer:
         entry.update(audio=self.recordings.save(audio), transcript="", timings=timings)
         transcript = ""
         try:
+            # Speech too quiet for the VAD, as the satellite's after a wake word (AD-113): heard amplified (AD-138)
+            if not (heard or follow_up) and (quiet := await asyncio.to_thread(quiet_speech, audio)) is not None:
+                logger.warning(f"App speech heard only amplified, at level {quiet}")
+                heard = entry["vad_speech"] = True
             transcript, timings["stt"] = transcribed or (await self.timed_stt(audio) if heard else (None, 0.0))
             transcript = entry["transcript"] = transcript or ""
             unanswered = self._unanswered(transcript, follow_up)

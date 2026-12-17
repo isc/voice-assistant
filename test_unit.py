@@ -7379,6 +7379,25 @@ class TestWebApp(unittest.IsolatedAsyncioTestCase):
         ends = [len(c.args[0]) // FRAME_BYTES for c in self.server.stt.transcribe.await_args_list]
         self.assertEqual(ends, [35, 80])
 
+    async def test_speech_too_quiet_for_the_vad_is_heard_amplified(self):
+        """AD-138: Strasbourg's iPhone, « Je n'ai rien entendu » half the time; the recording described in the log,
+        and speech too quiet for the VAD heard amplified, as the satellite's (AD-113). Not in a follow-up."""
+        client = await self.client()
+        with patch("voice_server.quiet_speech", return_value=54), self.assertLogs("web_ui", "WARNING") as logs:
+            ws = await client.ws_connect("/api/listen")
+            await ws.send_bytes(bytes(32000))  # a second
+            await ws.send_str("end")
+            messages = [await ws.receive_json() for _ in range(3)]
+        self.assertEqual([m["type"] for m in messages], ["heard", "transcript", "reply"])
+        self.assertEqual(messages[1]["text"], "ferme les volets")
+        self.assertIn("App recording: 1.0 s, first audio after 0.0 s, ended by the page, level 0, no speech", logs.output[0])
+        with patch("voice_server.quiet_speech", return_value=54):
+            ws = await client.ws_connect("/api/listen?follow_up=1")
+            await ws.send_bytes(bytes(2048))
+            await ws.send_str("end")
+            self.assertEqual([await ws.receive_json() for _ in range(2)][1], {"type": "transcript", "text": ""})
+        self.server.stt.transcribe.assert_awaited_once()
+
     async def test_a_follow_up_nobody_spoke_in_ends_quietly(self):
         client = await self.client()
         ws = await client.ws_connect("/api/listen?follow_up=1")

@@ -23,7 +23,7 @@ from photos import SIZES
 from sites import Household, Site, is_another_s_box, site_at_address
 from spotify import CONTROLS
 from timer import due_at
-from vad import MAX_SECONDS, WAIT_FOR_FOLLOW_UP, WAIT_FOR_SPEECH, SpeechEnd, Transcribed
+from vad import MAX_SECONDS, WAIT_FOR_FOLLOW_UP, WAIT_FOR_SPEECH, SpeechEnd, Transcribed, level
 
 logger = logging.getLogger(__name__)
 
@@ -246,27 +246,40 @@ async def _listen(
     recording, speech, held = bytearray(), SpeechEnd(), False
     loop = asyncio.get_running_loop()
     start = loop.time()
+    first, ended = None, "the 30 s"  # when audio came, and what ended the listening
     while len(recording) < _MAX_RECORDING:
         limit = MAX_SECONDS if speech.heard or held else WAIT_FOR_FOLLOW_UP if follow_up else WAIT_FOR_SPEECH
         if (wait := limit - (loop.time() - start)) <= 0:
+            ended = "the wait"
             break
         try:
             message = await ws.receive(timeout=wait)
         except TimeoutError:
+            ended = "the wait"
             break
         if message.type == WSMsgType.BINARY:
+            first = first or loop.time() - start
             heard = speech.heard
             recording.extend(message.data)
             if speech.read(recording) and not held and await speech.finished(bytes(recording), transcribe):
+                ended = "silence"
                 break
             if speech.heard and not heard:
                 await _send(ws, {"type": "speech"})
         elif message.type == WSMsgType.TEXT:
             if message.data != "hold":  # « end »: done speaking
+                ended = "the page, held" if held else "the page"
                 break
             held = True
         else:
             return None
+    # Half the app's requests from one iPhone at Strasbourg got « Je n'ai rien entendu », the VAD scoring no
+    # frame speech, often several in a row (2026-12-16): what the recording was, without its voice (AD-138)
+    log = logger.info if speech.heard or follow_up else logger.warning  # a follow-up nobody spoke in ends so
+    log(
+        f"App recording: {len(recording) / 32000:.1f} s, first audio after {first or 0:.1f} s, ended by {ended}, "
+        f"level {level(bytes(recording))}{'' if speech.heard else ', no speech'}"
+    )
     return bytes(recording), speech.heard, speech.transcribed
 
 
