@@ -874,6 +874,15 @@ async function startAudio() {
   if (ctx.state !== 'running') throw new Error('suspended');
 }
 
+// A context made afresh at the next tap. Back from the background, an iPhone's kept one gave the microphone
+// no audio at all, up to six taps in a row (AD-142)
+function dropAudio() {
+  ctx?.close().catch(() => {});
+  ctx = null; captureModule = null;
+}
+// The microphone sends its first chunk (64 ms) within this, or it captures nothing
+const MIC_START_MS = 1000;
+
 // Downsampled to 16 kHz by averaging each output sample's span of input (a box filter), 64 ms chunks
 const CAPTURE = `
 class Capture extends AudioWorkletProcessor {
@@ -995,20 +1004,35 @@ async function startVoice(followUp = false) {
   ws.onmessage = (m) => typeof m.data === 'string' ? onVoiceMessage(session, JSON.parse(m.data)) : session.stream?.addPcm(m.data);
   ws.onclose = () => { toast('Connexion perdue'); endVoice(session); };
 
+  let chunks = 0, audio = null;  // audio(): the first chunk came
+  const onChunk = (pcm, rms) => {
+    chunks++;
+    audio?.();
+    // The cue when the microphone really captures, not at the tap: a few hundred milliseconds before,
+    // « Ferme les volets » lost its first sound and came out « Femme les volets » (2026-10-13)
+    if (dock.dataset.voice === 'starting' && voice.session === session) {
+      setVoice(followUp ? 'followup' : 'listening');
+      if (!followUp) { earcon(true); vibrate(15); }
+    }
+    // 0 at -50 dBFS, 1 at -10 dBFS
+    voice.target = Math.max(0, Math.min(1, (20 * Math.log10(rms + 1e-6) + 50) / 40));
+    say(session, pcm);
+  };
   try {
-    const close = await openMic((pcm, rms) => {
-      // The cue when the microphone really captures, not at the tap: a few hundred milliseconds before,
-      // « Ferme les volets » lost its first sound and came out « Femme les volets » (2026-10-13)
-      if (dock.dataset.voice === 'starting' && voice.session === session) {
-        setVoice(followUp ? 'followup' : 'listening');
-        if (!followUp) { earcon(true); vibrate(15); }
-      }
-      // 0 at -50 dBFS, 1 at -10 dBFS
-      voice.target = Math.max(0, Math.min(1, (20 * Math.log10(rms + 1e-6) + 50) / 40));
-      say(session, pcm);
-    });
-    if (voice.session !== session || dock.dataset.voice === 'thinking') close();  // ended, or heard, meanwhile
-    else session.closeMic = close;
+    // A microphone that sends nothing is opened again once, in a context of its own (AD-142)
+    for (let tries = 2; tries--; ) {
+      const close = await openMic(onChunk);
+      if (voice.session !== session || dock.dataset.voice === 'thinking') { close(); return; }  // ended, or heard, meanwhile
+      session.closeMic = close;
+      if (!chunks) await new Promise((resolve) => { audio = resolve; setTimeout(resolve, MIC_START_MS); });
+      if (chunks || voice.session !== session) return;
+      closeMic(session);
+      dropAudio();
+      if (tries) try { await startAudio(); } catch { break; }
+    }
+    say(session, 'no audio');
+    endVoice(session);
+    toast('Le micro ne capte rien : touchez-le encore');
   } catch (err) {
     endVoice(session);
     toast(err.name === 'NotAllowedError' ? "L'accès au micro est refusé" : 'Micro indisponible');
@@ -1420,6 +1444,7 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     clearInterval(poller);
     if (voice.session) endVoice(voice.session);
+    dropAudio();
   } else {
     shownAt = Date.now();
     loadSites();

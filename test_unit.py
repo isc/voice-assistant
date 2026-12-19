@@ -7521,6 +7521,15 @@ class TestWebApp(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([await ws.receive_json() for _ in range(2)][1], {"type": "transcript", "text": ""})
         self.server.stt.transcribe.assert_awaited_once()
 
+    async def test_a_microphone_that_sends_nothing_is_told(self):
+        """AD-142: back from the background, Strasbourg's iPhone sent no audio at all; the page says so."""
+        client = await self.client()
+        with self.assertLogs("web_ui", "WARNING") as logs:
+            ws = await client.ws_connect("/api/listen")
+            await ws.send_str("no audio")
+            await ws.receive_json()
+        self.assertIn("App recording: 0.0 s, first audio after 0.0 s, ended by the page, no audio, level 0", logs.output[0])
+
     async def test_a_follow_up_nobody_spoke_in_ends_quietly(self):
         client = await self.client()
         ws = await client.ws_connect("/api/listen?follow_up=1")

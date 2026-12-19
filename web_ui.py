@@ -267,8 +267,8 @@ async def _listen(
             if speech.heard and not heard:
                 await _send(ws, {"type": "speech"})
         elif message.type == WSMsgType.TEXT:
-            if message.data != "hold":  # « end »: done speaking
-                ended = "the page, held" if held else "the page"
+            if message.data != "hold":  # « end »: done speaking, or « no audio »: its microphone sent none (AD-142)
+                ended = "the page" + (", held" if held else "") + (", no audio" if message.data == "no audio" else "")
                 break
             held = True
         else:
