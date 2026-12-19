@@ -41,6 +41,10 @@ _DANGLING = frozenset({
 # 2026-11-20 at 12:53 and 12:54 in Paris, two requests at 54 and 88 that Parakeet wrote right; every request
 # heard since 2026-10-11 at 431 or more, the room after a false wake at 345 or more
 _QUIET_LEVEL = 200
+# A phone's request, which a tap starts (AD-143): 2026-12-18 at 22:00, « Ferme le volet de ma chambre. » at 399, which
+# Parakeet wrote right and the VAD heard only amplified. Every other request from the app heard as it came at 504 or
+# more, none at 40 to 1000 found silent
+APP_QUIET_LEVEL = 1000
 _QUIET_GAIN = 10
 
 
@@ -52,10 +56,10 @@ def level(recording: bytes) -> int:
     return round(float(np.percentile(np.sqrt((halves**2).mean(axis=1)), 90))) if len(halves) else 0
 
 
-def quiet_speech(recording: bytes) -> Optional[int]:
-    """The level of a recording the VAD found silent, when it is speech after all: quieter than any request heard,
-    and speech to the VAD amplified (AD-113). None otherwise."""
-    if (loudness := level(recording)) >= _QUIET_LEVEL:
+def quiet_speech(recording: bytes, below: int = _QUIET_LEVEL) -> Optional[int]:
+    """The level of a recording the VAD found silent, when it is speech after all: under `below`, quieter than any
+    request heard, and speech to the VAD amplified (AD-113). None otherwise."""
+    if (loudness := level(recording)) >= below:
         return None
     amplified = np.clip(np.frombuffer(recording, np.int16).astype(np.int32) * _QUIET_GAIN, -32768, 32767)
     speech = SpeechEnd()

@@ -78,7 +78,16 @@ from recordings import RECORDINGS_DAYS, Recordings
 from sites import Conversation, Household, Site, Voice, load_households, site_at_address
 from spotify import CONTROLS, Spotify, SpotifyError, SpotifyNotConnected, SpotifySearchError
 from timer import Timer, due_at, saved, seconds_until
-from vad import FOLLOW_UP_SKIP, MAX_SECONDS, WAIT_FOR_FOLLOW_UP, WAIT_FOR_SPEECH, SpeechEnd, Transcribed, quiet_speech
+from vad import (
+    APP_QUIET_LEVEL,
+    FOLLOW_UP_SKIP,
+    MAX_SECONDS,
+    WAIT_FOR_FOLLOW_UP,
+    WAIT_FOR_SPEECH,
+    SpeechEnd,
+    Transcribed,
+    quiet_speech,
+)
 from web_ui import write_private
 
 logger = logging.getLogger(__name__)
@@ -3560,8 +3569,10 @@ class VoiceAssistantServer:
         entry.update(audio=self.recordings.save(audio), transcript="", timings=timings)
         transcript = ""
         try:
-            # Speech too quiet for the VAD, as the satellite's after a wake word (AD-113): heard amplified (AD-138)
-            if not (heard or follow_up) and (quiet := await asyncio.to_thread(quiet_speech, audio)) is not None:
+            # Speech too quiet for the VAD, as the satellite's after a wake word (AD-113): heard amplified (AD-138), up
+            # to a higher level, a tap saying someone speaks (AD-143)
+            quiet = None if heard or follow_up else await asyncio.to_thread(quiet_speech, audio, APP_QUIET_LEVEL)
+            if quiet is not None:
                 logger.warning(f"App speech heard only amplified, at level {quiet}")
                 heard = entry["vad_speech"] = True
             transcript, timings["stt"] = transcribed or (await self.timed_stt(audio) if heard else (None, 0.0))

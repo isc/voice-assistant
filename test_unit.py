@@ -67,7 +67,7 @@ import review.nightly as nightly
 from review.nightly import UNSTABLE, compare, failure, new_turns, scores_of
 import sites
 from sites import load_households, site_at_address
-from vad import FOLLOW_UP_SKIP, FRAME_BYTES, SpeechEnd, level, quiet_speech
+from vad import APP_QUIET_LEVEL, FOLLOW_UP_SKIP, FRAME_BYTES, SpeechEnd, level, quiet_speech
 import voiceprint
 from web_ui import (
     KEY_COOKIE, access_control, cross_site_guard, from_this_machine, is_trusted_client, setup_routes
@@ -5948,6 +5948,14 @@ class TestQuietMicrophone(unittest.IsolatedAsyncioTestCase):
         """The room after a false wake, at 345 or more: the VAD's verdict stands."""
         self.assertIsNone(quiet_speech(tone(300, 8)))
 
+    def test_a_phone_request_is_amplified_up_to_its_own_level(self):
+        """AD-143: Paris, 2026-12-18 at 22:00, « Ferme le volet de ma chambre. » at 399 into the phone, the VAD
+        hearing it only amplified; a satellite's room is as loud."""
+        recording = tone(20, 1.5) + tone(400, 1.5) + tone(20, 4.5)
+        self.assertIsNone(quiet_speech(recording))
+        self.assertEqual(quiet_speech(recording, APP_QUIET_LEVEL), 400)
+        self.assertIsNone(quiet_speech(tone(1000, 8), APP_QUIET_LEVEL))
+
     async def test_the_request_is_answered_and_the_satellite_restarted(self):
         server = satellite_server(self, "Tu peux fermer la porte de l'appart.")
         server.speech = SpeechEnd()
@@ -7504,13 +7512,18 @@ class TestWebApp(unittest.IsolatedAsyncioTestCase):
 
     async def test_speech_too_quiet_for_the_vad_is_heard_amplified(self):
         """AD-138: Strasbourg's iPhone, « Je n'ai rien entendu » half the time; the recording described in the log,
-        and speech too quiet for the VAD heard amplified, as the satellite's (AD-113). Not in a follow-up."""
+        and speech too quiet for the VAD heard amplified, as the satellite's (AD-113), up to a phone's own level
+        (AD-143). Not in a follow-up."""
         client = await self.client()
-        with patch("voice_server.quiet_speech", return_value=54), self.assertLogs("web_ui", "WARNING") as logs:
+        with (
+            patch("voice_server.quiet_speech", return_value=54) as quiet,
+            self.assertLogs("web_ui", "WARNING") as logs,
+        ):
             ws = await client.ws_connect("/api/listen")
             await ws.send_bytes(bytes(32000))  # a second
             await ws.send_str("end")
             messages = [await ws.receive_json() for _ in range(3)]
+        self.assertEqual(quiet.call_args.args[1:], (APP_QUIET_LEVEL,))
         self.assertEqual([m["type"] for m in messages], ["heard", "transcript", "reply"])
         self.assertEqual(messages[1]["text"], "ferme les volets")
         self.assertIn("App recording: 1.0 s, first audio after 0.0 s, ended by the page, level 0, no speech", logs.output[0])
