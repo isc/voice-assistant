@@ -65,6 +65,59 @@ exploit (echo-dot-assist issue 188).
 | Buanderie | Echo Dot 4th generation **with clock** | none: the 4th generation without clock alone has one |
 | two Echo Flex (Salon, Vestibule) | Echo Flex | none, its boot chain is not cracked (issue 83) |
 
+## Equipping a unit: a no-solder jig, and what was ordered
+
+Updated 2026-12-19. The three wires the route needs no longer have to be soldered to the board. A
+reusable jig holds three spring probes against the `J9` pads; it screws to the base through two of the
+existing screw holes, the rubber foot peeled off, without opening the shell. One jig does every unit
+in turn — only the probes are fixed in it, once; the jig itself unscrews and moves to the next.
+
+**The jig.** ECHO REBORN JIG v3.0 (elektrik-art), published 2026-12-17 under CC BY 4.0, designed and
+tested on the model without clock (`cannoli`); from echo-dot-assist discussion 290. Its parts:
+
+- the print, `models/pogo_board_v3.stl` (binary STL, 4204 triangles; comes out 50 × 34 × 11 mm, do
+  **not** rescale — it is in millimetres);
+- **3 × P75-B1** spring test probes, pointed ("spear"/tapered) tip, Ø 1.0 mm, ~16 mm;
+- **2 × 2.5 × 25 mm** self-tapping screws for plastic (mounting);
+- a **4-conductor USB-A data cable** (sacrificial), and a USB-C → USB-A adapter for the Mac's port;
+- an **insulating adhesive** (epoxy) to fix the probes — UV resin is an option, not a requirement;
+- heat-shrink, solder and flux (already to hand).
+
+Assembly, from this model's README and the jig's: solder the three wires to the **rear end face** of
+the probes (ground, D−, D+), never along the barrel; **cut the 5 V (VBUS) short and insulate it —
+never connect it**; set the probe tips **12 mm** below the platform; fix the probes with the
+insulating adhesive; check continuity to each USB signal and no shorts before use. Print in PLA,
+standard finish, ~20 % infill. At the pads, power inlet up: GND is the centre pad, D− directly below
+it, D+ beside — the same positions as `cannoli` (denizkoekden, issue 253). The mechanical fit of this
+`cannoli`-designed jig on the clock model is **not yet confirmed**: check the probe alignment before
+fixing them.
+
+Two other no-solder-to-board designs exist, both reusable, more universal if the ECHO REBORN jig does
+not seat on the clock shell: a programming plug (wvsbsp/Bernhard, discussion 351, tested on two units)
+and an adapter the Dot stands upright on (BuroShi, Printables 1964766, tested with firebreak and
+TECHO5).
+
+**The model with clock, unlocked and rooted.** On 2026-12-16 an owner reports a full run on a
+`cheesecake`: `firebreak unlock --device cheesecake` (firebreak 1.11.1) on an Apple Silicon Mac under
+macOS, no extra host setup, leaving rooted Fire OS 8349 in slot A, TWRP in slot B and root adb, the
+clock display then driven on the hardware (the Awinic `aw21036` variant). An AI-assisted write-up, the
+owner says, but hardware-confirmed; from issue 253. So `firebreak` now carries a `cheesecake` route,
+and the unlock runs on Ivan's own M1 Mac under macOS. **Still missing: the voice satellite (hassmic)
+is not ported to the clock model** — one can root it and drive the display, not yet make it a Home
+Assistant satellite. `cheesecake-os-builder` is gone (404 on 2026-12-16). Separately the 4th
+generation without clock (`brownie`) is now rooted too, firebreak's `cannoli` way (discussion 305).
+
+**What was ordered for the first unit** (2026-12-19), delivered to Paris:
+
+- probes: Amazon.fr, "100pcs P75-B1 Tapered Head 1.02mm" (Keenso / CHICIRIS-EU), ~8,69 €;
+- the jig: printed through Craftcloud, PLA black, **27,59 €** all-in (a minimum production cost
+  dominates for so small a part), from Imagination 3D Fashion SRL (Romania), ETA 29-30 Dec;
+- the 2 screws and the epoxy: from a hardware shop.
+
+The soldering iron and its consumables, the USB-C → USB-A adapter and the sacrificial cable are
+already to hand.
+
+
 ## Telling the model without opening it
 
 - A sphere with no 3.5 mm jack at the back, only the power socket: 5th generation (the 4th has the jack).
@@ -681,6 +734,12 @@ photos taken at an angle. With a battery the caliper reads to 0.01 mm, and none 
 - Gamer92000, [firebreak's cannoli guide](https://github.com/Gamer92000/firebreak/blob/main/docs/cannoli.md)
   and [echo-dot-assist's cannoli page](https://github.com/Gamer92000/echo-dot-assist/blob/main/devices/cannoli/README.md);
   [issue 253](https://github.com/Gamer92000/echo-dot-assist/issues/253), the model with clock
+- elektrik-art, [ECHO REBORN JIG v3.0](https://github.com/elektrik-art/echo-reborn-jig), the no-solder jig,
+  and BuroShi, [a pogo-pin adapter for cannoli](https://www.printables.com/model/1964766)
+- echo-dot-assist [discussion 290](https://github.com/Gamer92000/echo-dot-assist/discussions/290) (a pogo-pin jig),
+  [discussion 351](https://github.com/Gamer92000/echo-dot-assist/discussions/351) (a programming plug) and
+  [discussion 305](https://github.com/Gamer92000/echo-dot-assist/discussions/305) (the 4th generation rooted)
+- Craftcloud, [3D printing service](https://craftcloud3d.com/), where the jig was printed
 - HuskerMinion, [TECHO5 Dot](https://github.com/HuskerMinion/techo5-dot), its
   [cannoli hardware notes](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/hardware-cannoli.md)
   and [issue 105](https://github.com/HuskerMinion/techo5-dot/issues/105), build 8888
