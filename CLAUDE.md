@@ -18,6 +18,7 @@ Phone (web app) ─┴→ audio stream → voice_server.py / web_ui.py
                                    │    ├─ calendar_client.py → Google Calendar API (OAuth2)
                                    │    ├─ spotify.py → go-librespot (playback) + Spotify Web API (search)
                                    │    ├─ images.py → Wikipedia / Openverse (free, no key) → the web app, or cast to a Nest Hub
+                                   │    ├─ drawings.py → Z-Image (sd-cli, the bottom card): a picture made up → the web app, or cast to a Nest Hub
                                    │    └─ photos.py → Immich (the family's photos) → the web app, or a slideshow on a Nest Hub
                                    ├─ tts.py (Phonon 40M, CPU) → FLAC file
                                    ├─ web_ui.py → the web app on :8888 (static/index.html)
@@ -35,7 +36,7 @@ about with the Read tool; **`cat` or `grep` does not load it: read it yourself b
 | The home's devices: names and rooms, heating, locks, doors, alarm, vacuum | `ha_client.py`, `vacuum_schedules.py` | `devices.md` |
 | The web app, its access, push, timers | `web_ui.py`, `static/`, `push.py`, `timer.py` | `web-app.md` |
 | STT, TTS, voices, the GPU shared with Ollama | `stt.py`, `tts.py`, `voiceprint.py`, `onnx_gpu.py`, `requirements.txt` | `speech-gpu.md` |
-| Spotify, pictures, the family's photos | `spotify.py`, `images.py`, `photos.py` | `music-pictures.md` |
+| Spotify, pictures, the family's photos | `spotify.py`, `images.py`, `drawings.py`, `photos.py` | `music-pictures.md` |
 | Weather, places, the calendar | `weather.py`, `places.py`, `calendar_client.py`, `setup_calendar.py` | `services.md` |
 
 - `DECISIONS.md`: why, by number (AD-…): what was tried, measured, ruled out. Long: search it for the number.

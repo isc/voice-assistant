@@ -1643,3 +1643,22 @@ This document tracks all architecture and technology decisions made for this pro
 - **Decision**: the app's requests the VAD found silent are heard amplified under 1000 (`vad.APP_QUIET_LEVEL`), the satellite's still under 200; follow-ups never. Any threshold from 400 to 1000 gives the same on the recordings kept: 1000 for the margin.
 - **Rejected**: Parakeet on every app request found silent at 300 or more (the review's proposal): the same risk, more code, and Parakeet on the room alone instead of what the VAD hears. The VAD's threshold or its 4 frames lowered: the voice scored 0.12, far under both.
 - **Trade-off**: a tap with nobody speaking while the television talks, at 400 to 1000, can be answered instead of « Je n'ai rien entendu ».
+
+## 2026-12-24: Pictures made up
+
+### AD-145: `draw_image`, a picture made up by Z-Image on the bottom card, shown once drawn
+- **Context**: « Dessine-moi un dragon » was in the ROADMAP since the second card. Since 2026-12-22 `sd-cli` draws a 1024² picture in ~10 s there, 7.1 GB at its peak (home-infra `charras/SETUP.md` §12). Ivan asked for it on 2026-12-24.
+- **Decision**:
+  - A tool, `draw_image(english_prompt, room)`, beside `show_image`, which looks up what exists. It shows where a picture of `show_image`'s would: the app that asks, else the home's screen (AD-069).
+  - **The reply does not wait**: the call begins the drawing and says it is coming « dans une quinzaine de secondes ». Once drawn it is cast to the screen; the app's page asks for `api/drawings/<name>` with the reply, « Je dessine… » in its place, and the server answers when it is there. One that fails is said failed in the app, and by the satellite that asked, once idle.
+  - `drawings.Painter` runs `sd-cli` for each picture, one at a time, on the card `DRAWING_GPU` names: nothing stays loaded there. Refused before it begins, the reply saying why, when under 7.5 GB are free (a song, a training), or with three begun. `drawings.Drawings` keeps a household's 90 days, under a name not to be guessed, which is all a screen has to fetch it on the LAN.
+  - **In English**: described in French, 3 scenes of 4 lost something (a hedgehog drawn as a mouse, a tree house as a tree, a helmet as a cap), kept in the same 4 in English. The parameter's name does it: called `description`, « en anglais » in its text, gemma wrote French 45 times of 45.
+  - **The style is read in the request** (`style_said`), then is the last picture's. As a parameter, « génère une photo de… » had it 10 times of 10 or none, as the wording of the rest of the tool changed.
+  - « Ajoute-lui un chapeau » keeps the last picture's seed: the same dragon, near enough. « Une autre », the same words again, draws another. « Mets-le sur l'écran » casts the one the app shows. All forgotten with the conversation's history, not at a new wake word: a drawing takes longer than the follow-up's 5 s.
+  - **Children ask**: the model is told to refuse what is not for them, and a real person as a photo; words of the first kind in its description are refused by the server too.
+- **Measured** with `gemma4:12b-8k`, `test_scenarios.py`, nothing drawn: AD-145's 13 turns, 130/130, 10 runs each (a dragon then its hat, from the satellite, a colouring page, a photo, manga, the app's to the screen, « Montre-moi un okapi » still the web's, two refusals). The other scenarios, twice each: 424 turns of 426, against 420 on `main`, the same hour. The prompt grows by 143 tokens, to 7,168 for a first request from Paris: nearer the 7,900 at which the ROADMAP takes up fewer tools a request.
+  - **The tool's words move the others**: with ~70 tokens more and beside `show_photos`, AD-140's photos on show were said unfound 14 times of 20 (0 of 20 on `main`). Short, and before the calendar's tools: 3 of 84.
+  - Drawn: 1280×800 in 10 to 14 s, 19 with a training on the same card and the model read from the disk.
+- **The style's words**, over 60 pictures: « children's picture book » put children beside the fox; « no text » a line of Chinese on 1 in 10, none of 24 without it; « simple composition » left the background white.
+- **Rejected**: waiting for the picture before replying: 12 s of silence, or « Un petit instant. » (AD-079) each time. `sd-server` kept loaded: 7 GB of a card the songs and the speech-to-text use. Drawing on the LLM's card: no room.
+- **Trade-off**: a picture asked while a song is made is refused, not queued. The description being English, the app shows no caption. The words not for children are a short list, the model the first guard.

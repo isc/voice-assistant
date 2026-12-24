@@ -55,6 +55,8 @@ from ha_client import (
     normalize,
     without_home,
 )
+import drawings
+from drawings import Drawings, Painter
 from images import Picture, is_about
 import photos
 from photos import Immich, Photo, Slideshow, period, summary
@@ -184,6 +186,9 @@ def make_server(env=None):
     server._satellite_up = defaultdict(asyncio.Event)
     server.warm_llm = MagicMock()  # no LLM to warm; deleted for the real one
     server.voiceprints = MagicMock(embed=MagicMock(return_value=None))  # no model: no voice is told (AD-134)
+    server.painter = Painter(gpu="")  # no card to draw on (AD-145)
+    for household in server.households:
+        household.drawings = Drawings(household.directory / "drawings", server.painter)
     return server
 
 
@@ -223,6 +228,18 @@ def make_client() -> HAClient:
     client.robot_schedules = False
     client.building_door = None
     client._session = None
+    return client
+
+
+def make_screen_client() -> HAClient:
+    """make_client's home, with a Nest Hub for its screen."""
+    client = make_client()
+    client.entities["media_player.google_home"] = {
+        "friendly_name": "Google Home", "domain": "media_player", "state": "idle",
+        "attributes": {}, "area_id": "living_room", "area_name": "Living Room",
+    }  # fmt: skip
+    client.screens = ["media_player.google_home"]
+    client.call_service = AsyncMock(return_value="ok")
     return client
 
 
@@ -2529,13 +2546,7 @@ class TestShowImage(unittest.IsolatedAsyncioTestCase):
     PICTURE = Picture("https://upload.wikimedia.org/eiffel.jpg", "image/jpeg", "Tour Eiffel", from_article=True)
 
     def setUp(self):
-        self.client = make_client()
-        self.client.entities["media_player.google_home"] = {
-            "friendly_name": "Google Home", "domain": "media_player", "state": "idle",
-            "attributes": {}, "area_id": "living_room", "area_name": "Living Room",
-        }  # fmt: skip
-        self.client.screens = ["media_player.google_home"]
-        self.client.call_service = AsyncMock(return_value="ok")
+        self.client = make_screen_client()
         self.server = make_server()
         self.server.ha_client = self.client
         patcher = patch("voice_server.find_image", AsyncMock(return_value=self.PICTURE))
@@ -2588,6 +2599,226 @@ class TestShowImage(unittest.IsolatedAsyncioTestCase):
         _, result = await self.show({"query": "tour Eiffel"}, browser=None)
         self.assertEqual(result, "Aucun écran ici")
         self.find.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# Tests: pictures made up (AD-145)
+# ---------------------------------------------------------------------------
+
+
+class TestDrawImage(unittest.IsolatedAsyncioTestCase):
+    """The reply does not wait for the picture, which shows where show_image's would, once drawn. sd-cli is a script
+    that writes its prompt as the picture."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        (self.folder / "bin").mkdir()
+        self.sd_cli('while [ "$1" != -p ]; do shift; done; prompt="$2"\n'
+                    'while [ "$1" != -o ]; do shift; done; printf %s "$prompt" > "$2"')  # fmt: skip
+        self.client = make_screen_client()
+        self.server = make_server({"SITES": "paris", "HOUSEHOLDS": "voisins", "VOISINS_SITES": "brest"})
+        self.server.ha_client = self.client
+        self.server.site.http_base_url = "http://192.168.1.189:8889/tts/"
+        self.painter = Painter(self.folder, "GPU-1")
+        self.free = self.painter._free_mib = AsyncMock(return_value=16000)
+        for household in self.server.households:
+            household.drawings = Drawings(self.folder / f"drawings-{household.name}", self.painter)
+            household.exchange_log = MagicMock()
+
+    def sd_cli(self, script: str) -> None:
+        path = self.folder / "bin/sd-cli"
+        path.write_text(f"#!/bin/sh\n{script}\n")
+        path.chmod(0o755)
+
+    async def draw(self, args: dict, browser: str | None = "phone42", said: str = "Dessine.") -> tuple[dict, str]:
+        self.server.new_request(browser)
+        self.server._said = said
+        call = {"function": "draw_image", "args": args}
+        return call, await self.server.execute_function("draw_image", args, call)
+
+    def drawn(self, call: dict) -> Path | None:
+        return self.server.drawings.path(call["drawing"].removeprefix("api/drawings/"))
+
+    async def shown(self) -> list[str]:
+        """What the screen was given, once every drawing is done."""
+        await asyncio.gather(*self.server._background_tasks)
+        return [c.kwargs["media_content_id"] for c in self.client.call_service.call_args_list if c.args[1] == "play_media"]
+
+    def test_offered_with_a_card_and_sd_cli(self):
+        def offered():
+            self.server.calendar_client = self.server.spotify = None
+            return "draw_image" in {t["name"] for t in self.server._tools()}
+
+        self.assertTrue(offered())
+        self.server.drawings.painter = Painter(self.folder, "")
+        self.assertFalse(offered())
+        self.server.drawings.painter = Painter(self.folder / "elsewhere", "GPU-1")
+        self.assertFalse(offered())
+
+    async def test_the_app_gets_it_once_drawn(self):
+        call, result = await self.draw({"english_prompt": "A green dragon."})
+        self.assertEqual(result, "Dessin commencé : il s'affichera tout seul sur l'écran de ce téléphone, dans l'application "
+                                 "(celui de la maison seulement si on le nomme) dans une quinzaine de secondes")
+        self.assertRegex(call["drawing"], r"^api/drawings/[0-9a-f]{32}\.jpg$")
+        # Asked for before it is drawn, as the page does
+        http = await app_client(self, self.server)
+        picture = await http.get(f"/{call['drawing']}")
+        self.assertEqual((picture.status, picture.content_type), (200, "image/jpeg"))
+        self.assertEqual(await picture.text(), f"A green dragon. {drawings.STYLES['dessin']}")
+        self.assertEqual((await http.get(f"/api/drawings/{'0' * 32}.jpg")).status, 404)
+        self.assertEqual(await self.shown(), [])
+
+    async def test_the_satellite_has_it_cast_once_drawn(self):
+        call, result = await self.draw({"english_prompt": "a cat"}, browser=None, said="Un coloriage de chat.")
+        self.assertEqual(result, "Dessin commencé : il s'affichera tout seul sur Google Home dans une quinzaine de secondes")
+        self.client.call_service.assert_not_awaited()
+        [url] = await self.shown()
+        # Under /tts/, which the Paris relay forwards
+        self.assertEqual(url, f"http://192.168.1.189:8889/tts/drawings/{self.drawn(call).name}")
+        self.assertIn("coloring page", self.drawn(call).read_text())
+
+    async def test_the_app_shows_goes_to_the_screen(self):
+        """« Mets-le sur l'écran »: that one, not another."""
+        for again in ({"english_prompt": "a cat"}, {}):
+            app, _ = await self.draw({"english_prompt": "a cat"})
+            screen, _ = await self.draw({**again, "room": "écran"})
+            self.assertEqual(screen["drawing"], app["drawing"])
+        # Asked again there: another
+        another, _ = await self.draw({"english_prompt": "a cat", "room": "écran"})
+        self.assertNotEqual(another["drawing"], app["drawing"])
+        self.assertEqual(len(await self.shown()), 3)
+
+    async def test_changed_it_keeps_its_seed(self):
+        """« Ajoute-lui un chapeau »: much the same picture; « un autre », another."""
+        self.painter._run = AsyncMock(side_effect=lambda prompt, seed, path: path.write_text(prompt))
+        for prompt in ("a cat", "a cat with a hat", "a cat with a hat"):
+            await self.draw({"english_prompt": prompt})
+        await self.shown()
+        cat, hat, other = (call.args[1] for call in self.painter._run.await_args_list)
+        self.assertEqual(cat, hat)
+        self.assertNotEqual(hat, other)
+
+    async def test_a_failure_is_told(self):
+        self.sd_cli("echo out of memory; exit 1")
+        self.server.devices["paris"] = api = MagicMock()
+        self.server.text_to_speech_stream = MagicMock(return_value="http://tts/1.flac")
+        self.server._announce = AsyncMock()
+        with self.assertLogs("drawings", "ERROR") as logs:
+            call, _ = await self.draw({"english_prompt": "a cat"}, browser=None)
+            self.assertEqual(await self.shown(), [])
+        self.assertIn("out of memory", logs.output[0])
+        self.assertEqual((call["failed"], call["result"]), (True, "Rien n'a été fait : le dessin a échoué"))
+        self.assertNotIn("drawing", call)
+        self.server.exchange_log.changed.assert_called_once_with()  # the page reads the entry again
+        self.server._announce.assert_awaited_once()
+        self.assertIs(self.server._announce.await_args.args[0], api)
+        self.assertIsNone(self.server.conversation.drawing)  # nothing to put on a screen
+        # From the app, the page alone says so
+        with self.assertLogs("drawings", "ERROR"):
+            await self.draw({"english_prompt": "a cat"})
+            await self.shown()
+        self.server._announce.assert_awaited_once()
+
+    async def test_too_long_is_a_failure(self):
+        self.sd_cli("exec sleep 30")
+        with patch("drawings._TIMEOUT", 0.1), self.assertLogs("drawings", "ERROR") as logs:
+            call, _ = await self.draw({"english_prompt": "a cat"})
+            await self.shown()
+        self.assertIn("nothing after", logs.output[0])
+        self.assertTrue(call["failed"])
+        self.assertEqual(self.painter.begun, {})
+
+    async def test_refused(self):
+        from voice_server import _NOTHING_DONE
+
+        async def refused(args: dict) -> str:
+            call, result = await self.draw(args)
+            self.assertNotIn("drawing", call)
+            self.assertRegex(result, _NOTHING_DONE)
+            return result
+
+        self.assertIn("que faut-il dessiner", await refused({}))
+        with self.assertLogs("drawings", "WARNING"):
+            self.assertIn("pour des enfants", await refused({"english_prompt": "A naked woman on a beach"}))
+        self.free.return_value = 4000
+        with self.assertLogs("drawings", "WARNING"):
+            self.assertIn("occupée", await refused({"english_prompt": "a cat"}))
+        self.painter.begun = dict.fromkeys("abc")
+        self.assertIn("déjà 3 dessins en cours", await refused({"english_prompt": "a cat"}))
+
+    async def test_the_card_is_not_asked_while_one_is_drawn(self):
+        """What the first takes is what the second will have."""
+        await self.draw({"english_prompt": "a cat"})
+        self.free.return_value = 4000
+        _, result = await self.draw({"english_prompt": "a dog"})
+        self.assertTrue(result.startswith("Dessin commencé"), result)
+        await self.shown()
+
+    async def test_a_rounds_calls_count_together(self):
+        self.server.new_request("phone42")
+        results = await asyncio.gather(*(
+            self.server.execute_function("draw_image", {"english_prompt": f"cat {n}"}, {}) for n in range(5)
+        ))  # fmt: skip
+        self.assertEqual(sum(result.startswith("Dessin commencé") for result in results), 3)
+        await self.shown()
+
+    async def test_forgotten_with_the_conversation(self):
+        await self.draw({"english_prompt": "a cat"})
+        await self.shown()
+        conversation = self.server.conversation
+        conversation.id, conversation.last_time = None, time.time()  # a new wake word, the history still there
+        self.server._continue(conversation)
+        self.assertIsNotNone(conversation.drawing)
+        conversation.last_time = 0
+        self.server._continue(conversation)
+        self.assertIsNone(conversation.drawing)
+
+    async def test_no_screen_at_the_satellites_home(self):
+        self.client.screens = []
+        _, result = await self.draw({"english_prompt": "a cat"}, browser=None)
+        self.assertEqual(result, "Aucun écran ici")
+
+    async def test_served_by_its_name_on_the_lan_by_its_household_in_the_app(self):
+        call, _ = await self.draw({"english_prompt": "<lora:x:1> a cat"})
+        await self.shown()
+        name = call["drawing"].removeprefix("api/drawings/")
+        self.assertNotIn("<", self.server.drawings.path(name).read_text())  # sd-cli's syntax
+        self.assertIsNone(self.server.households[1].drawings.path(name))
+        app = web.Application()
+        app.router.add_get(r"/tts/drawings/{name:[0-9a-f]{32}\.jpg}", self.server._serve_drawing)
+        async with TestClient(TestServer(app)) as http:
+            self.assertEqual((await http.get(f"/tts/drawings/{name}")).status, 200)
+            self.assertEqual((await http.get(f"/tts/drawings/{'0' * 32}.jpg")).status, 404)
+
+    async def test_in_the_style_the_request_says(self):
+        """Then in the last one's, until another is said; one the description says is kept."""
+        for request, prompt, style in (
+            ("Génère une photo d'un chat.", "A cat", "photo"),
+            ("Ajoute-lui un chapeau.", "A cat with a hat", "photo"),
+            ("Fais-moi un dessin à colorier.", "A castle", "coloriage"),
+            ("Dessine un chat qui prend une photo.", "A cat taking a photo", "dessin"),
+            ("Dessine un chat façon manga.", "A cat in manga style", "autre"),
+            ("Avec un chapeau.", "A cat with a hat in manga style", "autre"),
+        ):
+            call, _ = await self.draw({"english_prompt": prompt}, said=request)
+            await self.shown()
+            self.assertEqual(self.drawn(call).read_text(), f"{prompt}. {drawings.STYLES[style]}".removesuffix(". "), request)
+
+    async def test_kept_90_days(self):
+        call, _ = await self.draw({"english_prompt": "a cat"})
+        await self.shown()
+        old = self.drawn(call)
+        os.utime(old, (time.time() - 91 * 86400,) * 2)
+        await self.draw({"english_prompt": "a dog"})
+        await self.shown()
+        self.assertFalse(old.exists())
+
+    def test_said_drawn_with_no_call(self):
+        for reply in ("Je te dessine un dragon !", "C'est parti, je vais dessiner un chat.", "J'ai dessiné un chat."):
+            self.assertTrue(claims_completed_action(reply), reply)
+        self.assertFalse(claims_completed_action("Tu veux que je dessine un chat ?"))
 
 
 # ---------------------------------------------------------------------------
@@ -2822,13 +3053,7 @@ class TestShowPhotos(unittest.IsolatedAsyncioTestCase):
     """Asked from the app, the photos show there; from the satellite or naming the screen, a slideshow there."""
 
     def setUp(self):
-        self.client = make_client()
-        self.client.entities["media_player.google_home"] = {
-            "friendly_name": "Google Home", "domain": "media_player", "state": "idle",
-            "attributes": {}, "area_id": "living_room", "area_name": "Living Room",
-        }  # fmt: skip
-        self.client.screens = ["media_player.google_home"]
-        self.client.call_service = AsyncMock(return_value="ok")
+        self.client = make_screen_client()
         self.server = make_server()
         self.server.ha_client = self.client
         self.server.site.http_base_url = "http://192.168.1.189:8889/tts/"

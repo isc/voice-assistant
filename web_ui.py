@@ -309,12 +309,12 @@ class ExchangeLog:
         self.path = path
         self.max_entries = max_entries
         self.entries = self._load()
-        # Changes with each entry, and from one run of the server to the next
-        self._started, self._added = time.time_ns(), 0
+        # Changes with the entries, and from one run of the server to the next
+        self._started, self._changes = time.time_ns(), 0
 
     @property
     def etag(self) -> str:
-        return f'"{self._started}-{self._added}"'
+        return f'"{self._started}-{self._changes}"'
 
     def _load(self):
         try:
@@ -362,9 +362,13 @@ class ExchangeLog:
             "client": client,  # the browser that sent it, for its own conversation (AD-060)
         }
         self.entries.append(entry)
-        self._added += 1
         if len(self.entries) > self.max_entries:
             self.entries = self.entries[-self.max_entries :]
+        self.changed()
+
+    def changed(self):
+        """An entry was added, or a call of one's changed (a drawing that failed, AD-145): the pages read them again."""
+        self._changes += 1
         self._save()
 
 
@@ -640,6 +644,12 @@ def setup_routes(app, server):
             raise web.HTTPNotFound()
         return await server.immich.response(request.match_info["asset"], size)
 
+    async def handle_drawing(request):
+        """A picture made up (AD-145), waited for while it is drawn: the page asks for it as soon as the reply is in."""
+        if not (path := await server.drawings.finished(request.match_info["name"])):
+            raise web.HTTPNotFound()
+        return web.FileResponse(path, headers={"Cache-Control": "private, max-age=31536000, immutable"})
+
     async def handle_health(request):
         """Health check: status of STT, TTS, LLM, HA, and ESP.
 
@@ -721,6 +731,7 @@ def setup_routes(app, server):
     # The patterns keep the path inside the recordings folder
     app.router.add_get(r"/recordings/{recording:[\d-]+/[\d_]+\.wav}", handle_recording)
     app.router.add_get(r"/api/photos/{asset:[0-9a-f-]{36}}", handle_photo)
+    app.router.add_get(r"/api/drawings/{name:[0-9a-f]{32}\.jpg}", handle_drawing)
     app.router.add_post("/api/send", handle_web_send)
     app.router.add_post("/api/redo", handle_redo)
     app.router.add_post("/api/confirm", handle_confirm)

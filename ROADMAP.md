@@ -62,8 +62,8 @@ First version: the music playing and `show_image`, the two uses of the Default M
 - what touch a third-party receiver gets on a Nest Hub, likely little beyond the media controls: a screen driven by voice;
 - one app at a time: a cast from a phone, or "Hey Google", takes the screen back.
 
-### Generated pictures
-"Dessine-moi un dragon" → generate the picture locally and show it on the Nest Hub, next to `show_image` (AD-038). charras already has `stable-diffusion.cpp` with Z-Image-Turbo q8 in `/opt/sd/` (~10 s per 1024² image since 2026-12-22; exact command in home-infra `charras/SETUP.md` §12). No longer blocked by VRAM: since 2026-10-25 it runs on the second card (home-infra `charras/SETUP.md` §23), with gemma resident on the first, `sd-cli` at 7.1 GB on the bottom card. That card also takes the house's long jobs (ACE-Step ~8–9 GB, ddmr's OCR up to 11 GB), so a picture asked while one runs must wait or say so. Unlike web pictures, the result is a local file, so it must be served over HTTP, beside `/tts/`, which the Paris relay forwards.
+### Pictures made up, further
+`draw_image` (AD-145) draws on request, in the app or on the screen. Left: printing a colouring page from the app; the family's own drawings found again later than the exchange log's 50 entries (they are kept 90 days, in `drawings/`); a picture sent to someone.
 
 ### The family's photos, further
 `show_photos` (AD-112) finds them by description, face, place and period. Faces have names since 2026-11-20 (« une photo avec Gisèle, Zoé et Emily » found 4); a person whose face has none is still refused by name. Still to come: Immich's albums by name and its favourites (« mes photos préférées »); its videos, which a Nest Hub plays.

@@ -42,6 +42,7 @@ class Conversation:
     shown_images: set = field(default_factory=set)  # pictures not to show twice
     # The last photos the web app showed, and their search: « affiche-les sur l'écran » casts those (AD-114)
     app_photos: Optional[tuple[dict, list]] = None
+    drawing: Optional[Any] = None  # drawings.Drawing, the last picture made up: « ajoute-lui un chapeau » (AD-145)
     events: list = field(default_factory=list)  # ids of the calendar events it made: « ce rendez-vous » (AD-072)
     # That of its last request after a wake word: a follow-up in another isn't one (AD-093). None when that request
     # came out of Parakeet as nothing: the one asked again sets it (AD-094)
@@ -112,6 +113,7 @@ class Household:
     exchange_log: Optional[Any] = None  # web_ui.ExchangeLog
     push: Optional[Any] = None  # push.Push, the browsers a timer rings on (AD-070)
     recordings: Optional[Any] = None  # recordings.Recordings
+    drawings: Optional[Any] = None  # drawings.Drawings, the pictures it had made up (AD-145)
 
 
 @dataclass(eq=False)

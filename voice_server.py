@@ -69,6 +69,7 @@ from ha_client import (
     turns_by_name,
     words,
 )
+from drawings import Drawings, Painter
 from images import find_image
 from photos import UNSEEN, Immich, Slideshow, summary
 from calendar_client import EVENT_WRITES, asks_event, with_a_reminder
@@ -672,6 +673,7 @@ class VoiceAssistantServer:
     exchange_log = _household_attribute("exchange_log")
     push = _household_attribute("push")
     recordings = _household_attribute("recordings")
+    drawings = _household_attribute("drawings")
     # Per satellite, the active site's (sites.Voice)
     audio_buffer = _voice_attribute("audio_buffer")
     audio_channel_1 = _voice_attribute("audio_channel_1")
@@ -703,6 +705,7 @@ class VoiceAssistantServer:
 
     def __init__(self):
         self.llm_config = (LLM_API_KEY, LLM_MODEL, LLM_URL)  # for /health
+        self.painter = Painter()
         self.households: list[Household] = load_households()
         for household in self.households:
             self._open_files(household)
@@ -767,6 +770,7 @@ class VoiceAssistantServer:
         household.push = Push(household.directory / "push.json")
         days = household.config.get("recordings_days", 0) if household.name else RECORDINGS_DAYS
         household.recordings = Recordings(household.directory / "recordings", days)
+        household.drawings = Drawings(household.directory / "drawings", self.painter)
         self._keep_timers(household)
 
     @property
@@ -1025,6 +1029,7 @@ class VoiceAssistantServer:
         setup_routes(app, self)
         app.router.add_get("/tts/stream/{name}", self.tts.handle_stream)
         app.router.add_get(r"/tts/photos/{token:[\w-]+}.jpg", self._serve_photo)
+        app.router.add_get(r"/tts/drawings/{name:[0-9a-f]{32}\.jpg}", self._serve_drawing)
         # No listing: the LAN may fetch a reply by its URL, not browse every one
         app.router.add_static("/tts/", self.tts_dir)
         app.router.add_get("/spotify/stream.mp3", self._serve_spotify)
@@ -1863,6 +1868,8 @@ class VoiceAssistantServer:
             return await self._move_media(arguments.get("room"))
         if function_name == "show_image":
             return await self._show_image(arguments.get("query", ""), arguments.get("room"), call)
+        if function_name == "draw_image":
+            return await self._draw_image(arguments, call)
         if function_name == "show_photos":
             return await self._show_photos(arguments, call)
         if function_name == "slideshow":
@@ -2709,6 +2716,56 @@ class VoiceAssistantServer:
         await self._media_play_url(("ha", screen), picture.url, picture.content_type)
         return f"Image affichée sur {self.ha_client.entities[screen]['friendly_name']} : {shown}"
 
+    async def _draw_image(self, arguments: dict, call: dict) -> str:
+        """A picture made up (AD-145): begun here, shown once drawn where show_image's would be. ~10 s: the reply does
+        not wait for it."""
+        screen, refusal = await self._screen(arguments.get("room"))
+        if refusal:
+            return refusal
+        asked, last = str(arguments.get("english_prompt") or "").strip(), self.conversation.drawing
+        if screen and last and last.in_app and asked in ("", last.asked):
+            drawing = last  # « mets-le sur l'écran »: the one the app shows, not another
+        elif isinstance(drawing := await self.drawings.begin(asked, self._said or "", last), str):
+            return drawing
+        self.conversation.drawing = drawing._replace(in_app=not screen)
+        call["drawing"] = f"api/drawings/{drawing.name}"  # the page asks for it at once, and gets it once drawn
+        self._in_background(self._show_drawing(drawing.name, screen, call), drained=False)
+        where = f"sur {self._speaker_name(('ha', screen))}" if screen else IN_APP
+        return _pictures_shown(f"Dessin commencé : il s'affichera tout seul {where} dans une quinzaine de secondes")
+
+    async def _show_drawing(self, name: str, screen: Optional[str], call: dict) -> None:
+        """A drawing cast to its screen once made."""
+        if not await self.drawings.finished(name):
+            await self._drawing_failed(name, screen, call)
+        elif screen:
+            url = urljoin(self.site.http_base_url, f"drawings/{name}")
+            if failure := await self._media_play_url(("ha", screen), url, "image/jpeg"):
+                logger.warning(f"Drawing {name} not shown on {screen}: {failure}")
+
+    async def _drawing_failed(self, name: str, screen: Optional[str], call: dict) -> None:
+        """Its reply said it was coming: the app's page says it is not, and the satellite that asked, once idle."""
+        del call["drawing"]
+        call["result"] = "Rien n'a été fait : le dessin a échoué"
+        _mark_outcome(call, call["result"])
+        self.exchange_log.changed()
+        if (last := self.conversation.drawing) and last.name == name:
+            self.conversation.drawing = None
+        if self._client or not screen:
+            return
+        for _ in range(60 // _SATELLITE_IDLE_POLL):  # not after an hour of music
+            if (api := self.device) and not self._satellite_busy(self.site, api):
+                text = "Désolé, je n'ai pas réussi à faire le dessin."
+                return await self._announce(api, self.text_to_speech_stream(text), text, follow_up=False)
+            await asyncio.sleep(_SATELLITE_IDLE_POLL)
+
+    async def _serve_drawing(self, request: web.Request) -> web.StreamResponse:
+        """A drawing for its screen, whichever household's: the LAN has no key, and its name is not to be guessed."""
+        name = request.match_info["name"]
+        for household in self.households:
+            if path := household.drawings.path(name):
+                return web.FileResponse(path)
+        raise web.HTTPNotFound()
+
     async def _show_photos(self, arguments: dict, call: dict) -> str:
         """The family's photos from Immich, in the web app that asks, else on the home's screen as a slideshow, as a
         picture of show_image's (AD-112). The photos go in the call's log entry either way; « d'autres » finds
@@ -3293,6 +3350,7 @@ class VoiceAssistantServer:
             vacuum_schedules=schedules,
             building_door=any(client.building_door for client in clients),
             photos=self.immich is not None,
+            drawings=self.drawings.painter.ready,
         )
 
     def _continue(self, conversation) -> None:
@@ -3303,6 +3361,7 @@ class VoiceAssistantServer:
                 logger.info("Conversation ended or expired, starting fresh")
             conversation.history = []
             conversation.id = None
+            conversation.drawing = None  # with the history: « ajoute-lui un chapeau » comes after a new wake word
         conversation.last_time = now
         if not conversation.id:
             conversation.id = int(now)

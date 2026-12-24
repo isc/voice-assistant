@@ -54,7 +54,8 @@ ESP (wake word) → audio stream → voice_server.py
                                    │    ├─ places.py → OpenStreetMap (Photon, Nominatim)
                                    │    ├─ calendar_client.py → Google Calendar API
                                    │    ├─ spotify.py → go-librespot + Spotify Web API
-                                   │    └─ images.py → Wikipedia / Openverse, cast to a Nest Hub
+                                   │    ├─ images.py → Wikipedia / Openverse, cast to a Nest Hub
+                                   │    └─ drawings.py → stable-diffusion.cpp (Z-Image), a picture made up
                                    ├─ tts.py (Phonon 40M, CPU) → FLAC audio
                                    └─ web_ui.py → debug UI on :8888
 Speakers fetch /tts/*.flac, radio streams and /spotify/stream.mp3 over HTTP.

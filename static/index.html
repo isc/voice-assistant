@@ -100,6 +100,11 @@
   .pic a { display: block; }
   .pic img { display: block; max-width: 100%; max-height: 55vh; border-radius: 16px; border: 1px solid var(--line); background: var(--surface-2); }
   .pic figcaption { margin: 4px 6px 0; font-size: 12px; color: var(--text-3); overflow-wrap: anywhere; }
+  /* A picture being drawn, its place kept until it covers the words (AD-145) */
+  .drawing { position: relative; border-radius: 16px; background: var(--surface-2); }
+  .drawing::before { content: "Je dessine…"; position: absolute; inset: 0; display: grid; place-items: center; color: var(--text-3); animation: blink 2.4s infinite; }
+  .drawing.drawn::before { content: none; }
+  .pic .drawing img { position: relative; height: auto; object-fit: contain; background: none; }
   .photos { display: flex; gap: 6px; max-width: 100%; margin: 8px 2px 0; padding-bottom: 4px; overflow-x: auto; scroll-snap-type: x proximity; }
   .photo { flex: none; scroll-snap-align: start; }
   .photo img { display: block; height: 120px; border-radius: 12px; border: 1px solid var(--line); background: var(--surface-2); }
@@ -397,7 +402,7 @@ const TOOLS = {
   query_calendar: ['Agenda', 'cal'], create_event: ['Nouvel événement', 'cal'], update_event: ['Événement modifié', 'cal'], delete_event: ['Événement supprimé', 'cal'],
   play_music: ['Spotify', 'note'], music_control: ['Spotify', 'note'], play_radio: ['Radio', 'radio'],
   stop_media: ['Stop', 'vol'], move_media: ['Son passé sur', 'vol'], set_volume: ['Volume', 'vol'], change_volume: ['Volume', 'vol'],
-  show_image: ['Image', 'image'], show_photos: ['Photos', 'image'], slideshow: ['Diaporama', 'image'], vacuum: ['Aspirateur', 'vacuum'],
+  show_image: ['Image', 'image'], draw_image: ['Dessin', 'image'], show_photos: ['Photos', 'image'], slideshow: ['Diaporama', 'image'], vacuum: ['Aspirateur', 'vacuum'],
   vacuum_schedule: ['Programmation aspirateur', 'vacuum'],
 };
 const toolOf = (name) => TOOLS[name] || [name, 'tool'];
@@ -502,6 +507,8 @@ function botMsg(e) {
   const acts = calls.length ? `<div class="acts">${calls.map(describeCall).join('')}</div>` : '';
   // A picture show_image found: here, where the request came from the app, and on a screen if it named one (AD-069)
   const pics = calls.filter((tc) => tc.image && !gone.has(tc.image.url)).map(({image: p}) => `<figure class="pic"><a href="${esc(p.url)}" target="_blank" rel="noopener noreferrer"><img src="${esc(p.url)}" alt="${esc(p.caption)}" loading="lazy" decoding="async" referrerpolicy="no-referrer"></a><figcaption>${esc(p.caption)}</figcaption></figure>`).join('')
+    // A picture made up, asked for while it is drawn: the server answers once it is (AD-145)
+    + calls.filter((tc) => tc.drawing && !gone.has(tc.drawing)).map(({drawing: url}) => `<figure class="pic"><a class="drawing" href="${esc(url)}" target="_blank" rel="noopener noreferrer"><img src="${esc(url)}" alt="Dessin" width="1280" height="800" loading="lazy" decoding="async"></a></figure>`).join('')
     // The family's photos show_photos found, a strip of thumbnails, each opening its larger one (AD-112)
     + calls.filter((tc) => tc.photos).map(({photos}) => `<div class="photos">${photos.map((p) => ({...p, thumb: p.url + '?size=thumbnail'})).filter((p) => !gone.has(p.thumb)).map((p) => `<a class="photo" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer"><img src="${esc(p.thumb)}" alt="${esc(p.caption)}" title="${esc(p.caption)}" loading="lazy" decoding="async"></a>`).join('')}</div>`).join('');
   // A lock that pulls its latch has « Ouvrir » beside « Déverrouiller », on the same offer (AD-136)
@@ -539,7 +546,11 @@ const follow = () => { if (stick) thread.scrollTop = thread.scrollHeight; };
 new ResizeObserver(follow).observe(thread);
 // A picture taller once loaded; one gone from the web since (a deleted Flickr photo), left out, and not asked for again
 const gone = new Set();
-thread.addEventListener('load', (e) => { if (e.target.tagName === 'IMG') follow(); }, true);
+thread.addEventListener('load', (e) => {
+  if (e.target.tagName !== 'IMG') return;
+  e.target.closest('.drawing')?.classList.add('drawn');
+  follow();
+}, true);
 thread.addEventListener('error', (e) => {
   if (e.target.tagName !== 'IMG') return;
   gone.add(e.target.getAttribute('src'));
@@ -675,7 +686,7 @@ thread.addEventListener('click', (e) => {
   if (offer) confirmOffer(offer);
   const example = e.target.closest('[data-example]');
   if (example) { cmd.value = example.dataset.example; composerChanged(); cmd.focus(); }
-  const photo = e.target.closest('.photo');
+  const photo = e.target.closest('.photo, .drawing');
   if (photo) {
     e.preventDefault();
     const strip = [...photo.parentElement.children];

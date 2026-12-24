@@ -28,16 +28,16 @@ REASONING_EFFORT = os.environ.get("LLM_REASONING_EFFORT", "")
 # The calendar's verbs too: « je vais le supprimer de l'agenda », and nothing deleted (AD-133).
 _DONE = (
     "ouvert|ferm|allum|eteint|regl|lanc|programm|activ|desactiv|mis|baiss|mont|verrouill|arm|desarm|renvoy"
-    "|supprim|retir|effac|enlev|ajout|annul"
+    "|supprim|retir|effac|enlev|ajout|annul|dessin"
 )
 _PAST = f"{_DONE}|verifi|regard|control"
 _PRESENT = (
     "ferme|ouvre|allume|eteins|regle|lance|programme|mets|baisse|monte|verrouille|verifie|regarde|controle|renvoie"
-    "|supprime|retire|efface|enleve|ajoute|annule"
+    "|supprime|retire|efface|enleve|ajoute|annule|dessine"
 )
 _INFINITIVE = (
     "ouvrir|fermer|allumer|eteindre|regler|lancer|programmer|mettre|baisser|monter|verrouiller|activer|desactiver"
-    "|verifier|regarder|controler|armer|desarmer|renvoyer|supprimer|retirer|effacer|enlever|ajouter|annuler"
+    "|verifier|regarder|controler|armer|desarmer|renvoyer|supprimer|retirer|effacer|enlever|ajouter|annuler|dessiner"
 )
 # What is to come: « je vais le rouvrir », any promised attempt (« je vais essayer de forcer l'ouverture »)
 _PROMISE = (
@@ -124,6 +124,7 @@ def get_tool_definitions(
     vacuum_schedules=False,
     building_door=False,
     photos=False,
+    drawings=False,
 ) -> list:
     """Return LLM tool definitions. `homes`: the homes' names, which the door, heating, alarm and vacuum tools,
     get_state and get_sensor may name when there are several (AD-068, AD-071, AD-083, AD-106); `locks`: whether
@@ -132,7 +133,8 @@ def get_tool_definitions(
     alarms can be armed in, if some home has one (AD-083); `vacuum`: whether some home has a robot vacuum (AD-106);
     `vacuum_rooms`: the rooms it knows, if it can clean some only (AD-107);
     `vacuum_schedules`: whether its weekly schedules can be changed from here (AD-108); `building_door`: whether
-    some home has a building's street door to open (AD-111); `photos`: whether the family's photos are (AD-112)."""
+    some home has a building's street door to open (AD-111); `photos`: whether the family's photos are (AD-112);
+    `drawings`: whether pictures can be made up here (AD-145)."""
     # An action for later (AD-135): said in full by turn_on, referred to by the others (AD-115). Not on play_radio, a
     # radio for later being rare and the prompt near its 8K
     when = "Seulement si l'action est pour plus tard : « dans 10 min », « à 19:00 »"
@@ -582,6 +584,31 @@ def get_tool_definitions(
         },
     }
 
+    # A picture made up (AD-145), described in English, which the image model reads better (a hedgehog drawn as a mouse,
+    # a helmet as a cap); the parameter's name says so, gemma writing French otherwise. Short and before the calendar's:
+    # longer, or beside show_photos, it had gemma say the photos on show were not found (AD-140)
+    draw_tools = [
+        {
+            "name": "draw_image",
+            "description": (
+                "Dessiner ce qui est demandé : « dessine-moi… », « un coloriage de… », « génère une image de… ». "
+                "Pour changer le dessin ou le mettre sur l'écran, rappeler avec tout. Refuser ce qui n'est pas pour "
+                "des enfants, et une vraie personne en photo."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "english_prompt": {
+                        "type": "string",
+                        "description": "What the picture shows, in English: subject, action, setting, colours",
+                    },
+                    "room": {"type": "string", "description": "Comme pour show_image"},
+                },
+                "required": ["english_prompt"],
+            },
+        }
+    ] if drawings else []
+
     # The family's photos from Immich, on the screen as a slideshow, which slideshow drives (AD-112). Short: each
     # request's prompt reaches 7.2K tokens of the model's 8K, and the first wording took 482 more
     photo_tools = [
@@ -616,7 +643,7 @@ def get_tool_definitions(
             },
         },
     ] if photos else []
-    standalone_tools = [weather_tool, place_tool, *timer_tools, *calendar_tools, *media_tools, image_tool, *photo_tools]
+    standalone_tools = [weather_tool, place_tool, *timer_tools, *draw_tools, *calendar_tools, *media_tools, image_tool, *photo_tools]
     if not ha_client:
         return standalone_tools
 

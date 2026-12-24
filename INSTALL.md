@@ -229,4 +229,6 @@ link, history, timers and names; no music, photos or calendar, which are the fir
 | `WEB_UI_KEY` | (empty) | Key of the web UI's link through Tailscale Funnel (`/assistant/?k=<key>`); empty, Funnel gets 401 everywhere |
 | `IMMICH_URL` | `http://localhost:2283` | Immich, for the family's photos (AD-112) |
 | `IMMICH_API_KEY` | (empty) | A key of Immich's with `asset.read`, `asset.view`, `map.read`, `person.read`; empty, no photo tools |
+| `DRAWING_GPU` | (empty) | The UUID of the card that draws the pictures made up on request (AD-145, `nvidia-smi -L`), with 7.5 GB free: not the LLM's. Empty, no drawing tool |
+| `SD_DIR` | `/opt/sd` | stable-diffusion.cpp's `bin/sd-cli`, `lib/` and `models/` (Z-Image-Turbo, its text encoder and VAE) |
 | `RECORDINGS_DAYS` | `90` | Days voice requests are kept in `recordings/` (one folder per day, mode 700); `0` turns recording off |
