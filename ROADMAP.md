@@ -38,6 +38,14 @@ Parakeet v3 already transcribes 25 European languages with automatic detection: 
 - The LLM answering in the language of the request: the system prompt is French and says nothing about it.
 - The TTS speaking that language: the server loads Phonon's French model (AD-103). Gradium's `phonon-40m-multilingual` speaks English, French, German, Spanish and Portuguese with the same voices; the reply's language has to pick the language, either detected on the reply text or stated by the LLM. Compare its French with the French model's before switching.
 
+**Tried apart on 2026-12-23, set aside for later (Ivan)**: nobody needs it yet, the last 100 exchanges (50 a home) hold no request in another language. `ptts` 0.10.1, q8 on the CPU, each file read back by Whisper large-v3:
+- **French**: the multilingual model's Noémie is as well understood as ours (0.7 % of words wrong against 1.0 on AD-103's 20 replies), at the same speed (4 s of speech in ~0.2 s). Whisper does not judge how natural it sounds: to hear first, Gradium rates it lower.
+- **Another language needs another voice**: Noémie in English is misheard on 3 sentences of 8 (« There is a bakery » → « Teresa Becrian »), in Spanish on 2 of 5; Imogen, an English voice of the same catalogue, on none of the 8 in English.
+- **The language is set when the engine loads**, in Python: the `language` field of 0.10.0 is the servers'. So one engine a language beside the French one, which then keeps its voice (~300 MB of RAM each at most), or the text normalized apart by `ptts.normalize`.
+- **`ptts` stays at 0.8.0**: 0.10.1 is ~10 % faster and stops a text ending in « : » or « ) » from running on, which none of those 100 replies does, but its audio is no longer the same to the sample: to hear before adopting.
+
+The trial, its sentences and its files are kept in charras's `/opt/tts-essais/phonon-0.10` (`essai.py`, `note.py`). What would bring it back: guests who do not speak French, or the children wanting to speak English or Spanish with it.
+
 The request's language is already known: `language.py` (fastText, AD-093) gives a conversation the language of its wake-word request, when sure of it.
 
 ## Screen
