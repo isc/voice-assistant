@@ -63,7 +63,7 @@ First version: the music playing and `show_image`, the two uses of the Default M
 - one app at a time: a cast from a phone, or "Hey Google", takes the screen back.
 
 ### Pictures made up, further
-`draw_image` (AD-145) draws on request, in the app or on the screen. Left: printing a colouring page from the app; the family's own drawings found again later than the exchange log's 50 entries (they are kept 90 days, in `drawings/`); a picture sent to someone.
+`draw_image` (AD-145) draws on request, in the app or on the screen. Left: the family's own drawings found again later than the exchange log's 50 entries (they are kept 90 days, in `drawings/`); a picture sent to someone.
 
 ### The family's photos, further
 `show_photos` (AD-112) finds them by description, face, place and period. Faces have names since 2026-11-20 (« une photo avec Gisèle, Zoé et Emily » found 4); a person whose face has none is still refused by name. Still to come: Immich's albums by name and its favourites (« mes photos préférées »); its videos, which a Nest Hub plays.

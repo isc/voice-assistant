@@ -1662,3 +1662,11 @@ This document tracks all architecture and technology decisions made for this pro
 - **The style's words**, over 60 pictures: « children's picture book » put children beside the fox; « no text » a line of Chinese on 1 in 10, none of 24 without it; « simple composition » left the background white.
 - **Rejected**: waiting for the picture before replying: 12 s of silence, or « Un petit instant. » (AD-079) each time. `sd-server` kept loaded: 7 GB of a card the songs and the speech-to-text use. Drawing on the LLM's card: no room.
 - **Trade-off**: a picture asked while a song is made is refused, not queued. The description being English, the app shows no caption. The words not for children are a short list, the model the first guard.
+
+### AD-146: A picture printed from the app, by the phone
+- **Context**: Ivan, 2026-12-24: « qu'on puisse facilement imprimer une image depuis l'appli », a colouring page first of all (AD-145).
+- **Decision**: « Imprimer » under each drawing, and a printer on any picture full screen: a drawing, a photo of the family's, a picture from the web, which now opens there too instead of in a tab. The page prints the picture alone (`printPicture`, `#sheet`), on one A4 sheet, turned to fill it when it is wider than high: `@page { size: landscape }` is the browser's to follow or not. The phone's own dialog finds the printer of the home it is in; the server knows of none.
+- **An app installed on an iPhone** gets the share sheet instead, with its « Imprimer »: whether `window.print()` works there is not documented, and it fails without a word. In Safari, the page prints.
+- **Tested**: Chromium's PDF, one A4 page, a drawing and a portrait picture; Chrome 156 on the Android 17 emulator, in a tab: the system's dialog, « ISO A4 », 1/1, the picture turned; from an installed app (marzouzoute's, this one not installed there), `window.print()` opens the same dialog. The iPhone's path with `share` faked, on no iPhone. Not printed on paper.
+- **Rejected**: printing from the server, to Paris's HP DeskJet by IPP: a printer to configure at each home, on a Wi-Fi it drops from, for a tap less.
+- **Trade-off**: a picture from the web is no longer zoomed in a tab of its own. A drawing is 1280×800: ~120 dots an inch on A4.

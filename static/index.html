@@ -99,6 +99,8 @@
   .pic { margin: 8px 2px 0; max-width: 100%; }
   .pic a { display: block; }
   .pic img { display: block; max-width: 100%; max-height: 55vh; border-radius: 16px; border: 1px solid var(--line); background: var(--surface-2); }
+  .print { display: inline-flex; align-items: center; gap: 6px; min-height: 40px; margin-top: 6px; padding: 0 16px 0 12px; border-radius: 20px; background: var(--surface-2); color: var(--text); font-size: 14px; }
+  .drawing:not(.drawn) + .print { display: none; }
   .pic figcaption { margin: 4px 6px 0; font-size: 12px; color: var(--text-3); overflow-wrap: anywhere; }
   /* A picture being drawn, its place kept until it covers the words (AD-145) */
   .drawing { position: relative; border-radius: 16px; background: var(--surface-2); }
@@ -197,10 +199,21 @@
   #viewer .bar { position: absolute; inset: auto 0 0; display: flex; justify-content: space-between; gap: 12px; padding: 28px 16px calc(14px + env(safe-area-inset-bottom)); font-size: 14px; background: linear-gradient(transparent, rgb(0 0 0 / .6)); pointer-events: none; }
   #viewer .icon-btn { position: absolute; width: 44px; height: 44px; background: rgb(0 0 0 / .45); color: #fff; }
   #viewer-close { top: calc(10px + env(safe-area-inset-top)); right: 10px; }
+  #viewer-print { top: calc(10px + env(safe-area-inset-top)); left: 10px; }
   #viewer [data-step] { top: calc(50% - 22px); }
   #viewer [data-step="-1"] { left: 10px; }
   #viewer [data-step="1"] { right: 10px; transform: scaleX(-1); }
   @media (hover: none) { #viewer [data-step] { display: none; } }
+  /* A picture on paper, alone: A4 upright, one wider than high turned to fill it, as no phone has to be told to (« @page
+     size: landscape » is the browser's to follow or not) */
+  #sheet { display: none; }
+  @page { margin: 10mm; }
+  @media print {
+    html, body { height: auto; background: #fff; }
+    body > :not(#sheet) { display: none !important; }
+    #sheet { display: block; width: 188mm; height: 270mm; object-fit: contain; }
+    #sheet.turned { width: 270mm; height: 188mm; position: absolute; top: 0; left: 0; transform-origin: 0 0; transform: translateX(188mm) rotate(90deg); }
+  }
   dialog h2 { font-size: 17px; margin: 0; padding: 18px 20px 6px; }
   .row { display: flex; align-items: center; gap: 12px; width: 100%; padding: 13px 20px; text-align: left; }
   .row > span { flex: 1; display: flex; flex-direction: column; }
@@ -248,6 +261,7 @@
   <symbol id="i-radio" viewBox="0 0 24 24"><rect x="2" y="8" width="20" height="13" rx="2"/><path d="m6 8 10-5M6 12h3M6 16h3"/><circle cx="15" cy="14.5" r="3"/></symbol>
   <symbol id="i-vol" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4zM15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></symbol>
   <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-5-5L5 21"/></symbol>
+  <symbol id="i-print" viewBox="0 0 24 24"><path d="M6 9V3h12v6M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="7"/></symbol>
   <symbol id="i-vacuum" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M5.6 7.5h12.8"/><circle cx="12" cy="13.5" r="2.5"/></symbol>
   <symbol id="i-tool" viewBox="0 0 24 24"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.4-.6-.6-2.4z"/></symbol>
   <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 9v4M12 17h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></symbol>
@@ -311,8 +325,10 @@
   <div class="bar"><span id="viewer-caption"></span><span id="viewer-count"></span></div>
   <button type="button" class="icon-btn" data-step="-1" aria-label="Photo précédente"><svg class="i"><use href="#i-back"/></svg></button>
   <button type="button" class="icon-btn" data-step="1" aria-label="Photo suivante"><svg class="i"><use href="#i-back"/></svg></button>
+  <button type="button" class="icon-btn" id="viewer-print" aria-label="Imprimer"><svg class="i"><use href="#i-print"/></svg></button>
   <button type="button" class="icon-btn" id="viewer-close" aria-label="Fermer"><svg class="i"><use href="#i-x"/></svg></button>
 </dialog>
+<img id="sheet" alt="" referrerpolicy="no-referrer">
 
 <script>
 'use strict';
@@ -508,7 +524,7 @@ function botMsg(e) {
   // A picture show_image found: here, where the request came from the app, and on a screen if it named one (AD-069)
   const pics = calls.filter((tc) => tc.image && !gone.has(tc.image.url)).map(({image: p}) => `<figure class="pic"><a href="${esc(p.url)}" target="_blank" rel="noopener noreferrer"><img src="${esc(p.url)}" alt="${esc(p.caption)}" loading="lazy" decoding="async" referrerpolicy="no-referrer"></a><figcaption>${esc(p.caption)}</figcaption></figure>`).join('')
     // A picture made up, asked for while it is drawn: the server answers once it is (AD-145)
-    + calls.filter((tc) => tc.drawing && !gone.has(tc.drawing)).map(({drawing: url}) => `<figure class="pic"><a class="drawing" href="${esc(url)}" target="_blank" rel="noopener noreferrer"><img src="${esc(url)}" alt="Dessin" width="1280" height="800" loading="lazy" decoding="async"></a></figure>`).join('')
+    + calls.filter((tc) => tc.drawing && !gone.has(tc.drawing)).map(({drawing: url}) => `<figure class="pic"><a class="drawing" href="${esc(url)}" target="_blank" rel="noopener noreferrer"><img src="${esc(url)}" alt="Dessin" width="1280" height="800" loading="lazy" decoding="async"></a><button type="button" class="print" data-print="${esc(url)}">${icon('print')}<span>Imprimer</span></button></figure>`).join('')
     // The family's photos show_photos found, a strip of thumbnails, each opening its larger one (AD-112)
     + calls.filter((tc) => tc.photos).map(({photos}) => `<div class="photos">${photos.map((p) => ({...p, thumb: p.url + '?size=thumbnail'})).filter((p) => !gone.has(p.thumb)).map((p) => `<a class="photo" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer"><img src="${esc(p.thumb)}" alt="${esc(p.caption)}" title="${esc(p.caption)}" loading="lazy" decoding="async"></a>`).join('')}</div>`).join('');
   // A lock that pulls its latch has « Ouvrir » beside « Déverrouiller », on the same offer (AD-136)
@@ -686,11 +702,13 @@ thread.addEventListener('click', (e) => {
   if (offer) confirmOffer(offer);
   const example = e.target.closest('[data-example]');
   if (example) { cmd.value = example.dataset.example; composerChanged(); cmd.focus(); }
-  const photo = e.target.closest('.photo, .drawing');
-  if (photo) {
+  const print = e.target.closest('[data-print]');
+  if (print) printPicture(print.dataset.print);
+  const picture = e.target.closest('.photo, .pic a');
+  if (picture) {
     e.preventDefault();
-    const strip = [...photo.parentElement.children];
-    openViewer(strip, strip.indexOf(photo));
+    const strip = [...picture.parentElement.querySelectorAll('a')];
+    openViewer(strip, strip.indexOf(picture));
   }
 });
 // A button of the thread leaves the field focused: its blur brought the mic back, which moved the button away
@@ -728,23 +746,44 @@ async function sendText(text) {
 // which Chrome may also give the dialog itself: closing, however done, leaves that entry
 const viewer = $('viewer'), track = $('viewer-track');
 function openViewer(links, index) {
-  track.innerHTML = links.map((a) => `<img src="${esc(a.getAttribute('href'))}" alt="${esc(a.firstChild.alt)}" loading="lazy" decoding="async">`).join('');
+  track.innerHTML = links.map((a) => `<img src="${esc(a.getAttribute('href'))}" alt="${esc(a.firstChild.alt)}" loading="lazy" decoding="async" referrerpolicy="no-referrer">`).join('');
   viewer.showModal();
   track.scrollLeft = index * track.clientWidth;
   caption();
   history.pushState({viewer: true}, '');
 }
+const shownIndex = () => Math.round(track.scrollLeft / track.clientWidth);
 function caption() {
-  const i = Math.round(track.scrollLeft / track.clientWidth), n = track.children.length;
+  const i = shownIndex(), n = track.children.length;
   $('viewer-caption').textContent = track.children[i]?.alt || '';
   $('viewer-count').textContent = n > 1 ? `${i + 1} / ${n}` : '';
 }
 const step = (n) => track.scrollBy({left: n * track.clientWidth, behavior: 'smooth'});
 track.addEventListener('scroll', caption, {passive: true});
 $('viewer-close').addEventListener('click', () => viewer.close());
+$('viewer-print').addEventListener('click', () => printPicture(track.children[shownIndex()].getAttribute('src')));
 viewer.addEventListener('close', () => { track.replaceChildren(); if (history.state?.viewer) history.back(); });
 viewer.addEventListener('click', (e) => { const b = e.target.closest('[data-step]'); if (b) step(Number(b.dataset.step)); });
 viewer.addEventListener('keydown', (e) => { const n = {ArrowLeft: -1, ArrowRight: 1}[e.key]; if (n) step(n); });
+
+// The phone prints, on the printer it finds where it is (AirPrint, Android's print service): the server knows none.
+// An app installed on an iPhone has the share sheet instead, whose « Imprimer » does it: printing from the page there is
+// not sure to do anything, and says nothing when it does not
+async function printPicture(url) {
+  if (navigator.standalone) {
+    try {
+      const blob = await (await fetch(url)).blob();
+      return await navigator.share({files: [new File([blob], 'image.jpg', {type: blob.type})]});
+    } catch (err) {
+      if (err.name === 'AbortError') return;  // the sheet closed; else, a site that lets no page read its picture
+    }
+  }
+  const sheet = $('sheet');
+  sheet.src = url;
+  try { await sheet.decode(); } catch { return toast("L'image ne se charge pas"); }
+  sheet.classList.toggle('turned', sheet.naturalWidth > sheet.naturalHeight);
+  window.print();
+}
 
 // ---------------------------------------------------------------- Shortcuts
 // What this phone does often, at about this time of day, one tap to do again (AD-065). Learnt from the
