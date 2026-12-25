@@ -5669,6 +5669,11 @@ class TestReplyStream(unittest.IsolatedAsyncioTestCase):
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
 
+    async def test_an_ffmpeg_that_cannot_start_ends_the_stream(self):
+        self.tts._ffmpeg = AsyncMock(side_effect=OSError("no memory"))
+        url = self.tts.stream("Bonjour", "http://x/tts/")
+        self.assertEqual(await asyncio.wait_for(self.fetch(url), 2), b"")
+
     async def fetch(self, url: str) -> bytes:
         response = await self.client.get(url.removeprefix("http://x"))
         self.assertEqual((response.status, response.headers["X-Accel-Buffering"]), (200, "no"))  # the Paris relay

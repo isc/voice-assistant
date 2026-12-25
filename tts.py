@@ -203,14 +203,14 @@ class PhononTTS:
 
     async def _make(self, name: str, stream: _Stream, text: str) -> None:
         """ffmpeg's FLAC into the stream, as Phonon's chunks go into ffmpeg."""
-        ffmpeg = await self._ffmpeg("pipe:1")
 
-        async def collect():
+        async def collect(ffmpeg) -> None:
             while data := await ffmpeg.stdout.read(65536):
                 await stream.add(data)
 
-        try:
-            seconds, _ = await asyncio.gather(self._speak(text, ffmpeg), collect())
+        try:  # ffmpeg's start too: the satellite would wait for a stream that never ends
+            ffmpeg = await self._ffmpeg("pipe:1")
+            seconds, _ = await asyncio.gather(self._speak(text, ffmpeg), collect(ffmpeg))
             if await ffmpeg.wait():
                 raise RuntimeError(f"ffmpeg: {(await ffmpeg.stderr.read()).decode().strip()}")
             logger.info(f"TTS stream {name}: {seconds:.1f} s of speech in {time.time() - stream.created:.2f} s")
