@@ -2904,9 +2904,18 @@ class TestPhotos(unittest.IsolatedAsyncioTestCase):
             ("les années 90", "1990-01-01", "1999-12-31"),
             ("les grandes vacances il y a douze ans", "2014-07-01", "2014-08-31"),
             ("la Toussaint", "2026-10-18", "2026-11-03"),
+            ("avant-hier", "2026-11-18", "2026-11-18"),
+            ("le week-end de Pâques 2024", "2024-03-29", "2024-04-01"),
+            ("la semaine de Noël 2024", "2024-12-20", "2025-01-03"),
+            ("il y a une semaine", "2026-11-09", "2026-11-15"),
+            ("il y a trois mois", "2026-08-01", "2026-08-31"),
+            ("les trois derniers mois", "2026-08-01", "2026-11-20"),
+            ("depuis 2020", "2020-01-01", "2026-11-20"),
+            ("juillet et août 2024", "2024-07-01", "2024-08-31"),
+            ("2024-07-14", "2024-07-14", "2024-07-14"),
         ]:
             self.assertEqual(period(said, today), (date.fromisoformat(first), date.fromisoformat(last)), said)
-        for said in ("les vacances", "le 31 février 2024"):
+        for said in ("les vacances", "le 31 février 2024", "avant 2015"):
             self.assertIsNone(period(said, today), said)
 
     def test_summary(self):

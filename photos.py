@@ -89,10 +89,20 @@ def period(text: str, today: date) -> Optional[tuple[date, date]]:
     holidays, Noël, Pâques, the week-end, the week, yesterday… With no year, the latest one begun, or over for
     « dernier » (« l'été dernier », on 20 November 2026, is 2026's: the model said 2025's, whatever its tool's
     description said). None if it is none of these."""
-    t = re.sub(r"\s+", " ", fold(text).replace("’", "'"))
+    t = re.sub(r"\s+", " ", fold(text).replace("’", "'")).strip()
+    if since := re.fullmatch(r"depuis (.+)", t):
+        return (begun[0], today) if (begun := period(since[1], today)) else None
+    if re.match(r"avant (?!hier)", t):  # no first day: not understood, rather than the period itself
+        return None
+    if exact := re.search(r"\b((?:19|20)\d\d)-(\d\d)-(\d\d)\b", t):
+        try:
+            return (date(*map(int, exact.groups())),) * 2
+        except ValueError:
+            return None
     last = bool(re.search(r"\b(derni|passe)", t))
     years = [int(year) for year in re.findall(r"\b(?:19|20)\d\d\b", t)]
-    if ago := re.search(rf"il y a (\d+|{'|'.join(_NUMBER_WORDS)}) ans?\b", t):
+    number = rf"(\d+|{'|'.join(_NUMBER_WORDS)})"
+    if ago := re.search(rf"il y a {number} ans?\b", t):
         years.append(today.year - int(_NUMBER_WORDS.get(ago[1], ago[1])))
     if re.search(r"\bl'(annee|an) (derni|passe)", t):
         years.append(today.year - 1)
@@ -105,14 +115,32 @@ def period(text: str, today: date) -> Optional[tuple[date, date]]:
     if re.search(r"\baujourd'hui\b", t):
         return today, today
     if re.search(r"\bhier\b", t):
-        return today - timedelta(days=1), today - timedelta(days=1)
-    if re.search(r"\bweek-?end\b", t):
+        return (today - timedelta(days=2 if re.search(r"\bavant[- ]hier\b", t) else 1),) * 2
+    if back := re.search(rf"\bil y a {number} (jour|semaine|mois)", t) or re.search(
+        rf"\b{number} derni\w+ (jour|semaine|mois)", t
+    ):
+        n, unit = int(_NUMBER_WORDS.get(back[1], back[1])), back[2]
+        if unit == "mois":
+            year, month = divmod(today.year * 12 + today.month - 1 - n, 12)
+            begun, end = _month(year, month + 1)
+        else:
+            begun = end = today - timedelta(days=n * (7 if unit == "semaine" else 1))
+            if unit == "semaine":
+                begun -= timedelta(days=begun.weekday())
+                end = begun + timedelta(days=6)
+        return begun, end if back[0].startswith("il y a") else today  # « les trois derniers mois », until today
+    months = sorted(
+        (found.start(), i + 1) for i, name in enumerate(_MONTHS) if (found := re.search(rf"\b{name}\b", t))
+    )
+    # « Le week-end de Pâques 2024 », « la semaine du 14 juillet »: that date's, not the one just over
+    dated = years or months or re.search(rf"\b({'|'.join(_YEARLY)}|paques)\b", t)
+    if re.search(r"\bweek-?end\b", t) and not dated:
         saturday = today - timedelta(days=(today.weekday() - 5) % 7 + (7 if last and today.weekday() >= 5 else 0))
         return saturday, saturday + timedelta(days=1)
-    if re.search(r"\bsemaine\b", t):
+    if re.search(r"\bsemaine\b", t) and not dated:
         monday = today - timedelta(days=today.weekday() + (7 if last else 0))
         return monday, monday + timedelta(days=6)
-    month = next((i + 1 for i, name in enumerate(_MONTHS) if re.search(rf"\b{name}\b", t)), None)
+    month = months[0][1] if months else None
     if re.search(r"\bmois\b", t) and not month:
         first = today.replace(day=1)
         return _month(*((first - timedelta(days=1)) if last else first).timetuple()[:2])
@@ -132,6 +160,12 @@ def period(text: str, today: date) -> Optional[tuple[date, date]]:
 
         def span(year):
             return _easter(year) - timedelta(days=2), _easter(year) + timedelta(days=1)
+
+    elif len(months) > 1:  # « juillet et août 2024 », « de juin à août »
+        until = months[-1][1]
+
+        def span(year):
+            return date(year, month, 1), _month(year + (until < month), until)[1]
 
     elif month:
         day = re.search(rf"\b(\d{{1,2}})(?:er)? {_MONTHS[month - 1]}\b", t)
