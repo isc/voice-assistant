@@ -4020,6 +4020,22 @@ class TestCalendarEvents(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Date invalide", json.loads(await self.client.delete_event("dîner", "demain"))["error"])
         self.assertEqual(self.deleted, [])
 
+    async def test_the_title_asked_before_one_just_made(self):
+        for id_, title in (("zoe", "Cours de piano de Zoé"), ("charlie", "Cours de piano de Charlie")):
+            self.items.append({**self.items[0], "id": id_, "summary": title})
+        await self.client.delete_event("Cours de piano de Charlie", "2026-10-20", made=["zoe"])
+        self.assertEqual(self.deleted, ["charlie"])
+        await self.client.delete_event("le cours de piano", "2026-10-20", made=["zoe"])  # as well named: its own
+        self.assertEqual(self.deleted, ["charlie", "zoe"])
+
+    async def test_whole_days_moved_stay_so(self):
+        self.items.append({"id": "ski", "summary": "Vacances au ski", "start": {"date": "2026-10-20"},
+                           "end": {"date": "2026-10-28"}})  # fmt: skip
+        data = json.loads(await self.client.update_event("Vacances au ski", "2026-10-20", start_datetime="2027-02-27"))
+        self.assertEqual(self.patched, [("ski", {"start": {"date": "2027-02-27"}, "end": {"date": "2027-03-07"}})])
+        self.assertEqual((data["start"], data["end"]), ("toute la journée", "2027-03-06"))
+        self.assertNotIn("9h", data["note"])
+
     async def test_cet_evenement_is_the_one_this_conversation_made(self):
         made = []
         await self.client.create_event("Mariage", "2026-10-20 15:15", made=made)

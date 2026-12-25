@@ -308,7 +308,15 @@ class CalendarClient:
             body["summary"] = title
         if location:
             body["location"] = location
-        if start_dt or duration_minutes:
+        note = None
+        a_day_alone = start_dt and _A_DAY.fullmatch(start_datetime.strip()) and not duration_minutes
+        if a_day_alone and (first := item["start"].get("date")):
+            # Whole days moved stay so, and as many: eight days of holidays became an hour, at 9:00
+            day = start_dt.date()
+            length = datetime.fromisoformat(item["end"]["date"]) - datetime.fromisoformat(first)
+            body["start"], body["end"] = {"date": str(day)}, {"date": str(day + length)}
+            note = f"Dis ce jour dans ta réponse : {_relative(day, now.date()) or _date(start_dt)}"
+        elif start_dt or duration_minutes:
             if was := item["start"].get("dateTime"):
                 was = datetime.fromisoformat(was).astimezone(now.tzinfo)
                 if start_dt and _A_DAY.fullmatch(start_datetime.strip()):  # « décale le dentiste à mardi »
@@ -334,7 +342,7 @@ class CalendarClient:
             return _error("Erreur lors de la modification de l'événement")
         result = {"status": "updated", **_format_event(patched)}
         if start_datetime:
-            result["note"] = _to_say(start_dt, now)
+            result["note"] = note or _to_say(start_dt, now)
         return json.dumps(result, ensure_ascii=False)
 
     def _patch_event(self, event_id: str, body: dict) -> dict:
@@ -368,8 +376,8 @@ class CalendarClient:
         self._service.events().delete(calendarId="primary", eventId=event_id).execute()
 
     async def _one_event(self, event: str, day: datetime, made: list[str] | None) -> dict | str:
-        """The one event of that day a call names, or the error to answer it with: by the words of its title among
-        those the conversation made (`made`), then among all; when the call names none (« ce rendez-vous »), the
+        """The one event of that day a call names, or the error to answer it with: by the words of its title,
+        those the conversation made (`made`) first among equals; when the call names none (« ce rendez-vous »), the
         one it made that day."""
         try:
             items = await self._items(day, day + timedelta(days=1))
@@ -379,7 +387,9 @@ class CalendarClient:
 
         mine = [item for item in items if item["id"] in (made or ())]
         unnamed = len(mine) == 1 and not _title_words(event)
-        found = _matching(mine, event) or _matching(items, event) or (mine if unnamed else [])
+        # Its own first among equals only: « Cours de piano de Zoé », just made, went for « Cours de piano de Charlie »
+        named = _matching(items, event)
+        found = [item for item in named if item in mine] or named or (mine if unnamed else [])
         if len(found) == 1:
             return found[0]
         # « Rien n'a été fait » first: told « Lequel ? » alone, the model answered « C'est fait »
