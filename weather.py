@@ -25,6 +25,8 @@ _WMO_CODES = {
     51: "bruine légère",
     53: "bruine",
     55: "bruine forte",
+    56: "bruine verglaçante",
+    57: "forte bruine verglaçante",
     61: "pluie légère",
     63: "pluie",
     65: "forte pluie",
@@ -33,6 +35,7 @@ _WMO_CODES = {
     71: "neige légère",
     73: "neige",
     75: "forte neige",
+    77: "neige en grains",
     80: "averses légères",
     81: "averses",
     82: "fortes averses",
@@ -45,24 +48,19 @@ _WMO_CODES = {
 
 
 async def _geocode(city: str) -> Optional[tuple[float, float, str]]:
-    """Resolve city name to (lat, lon, display_name) via Open-Meteo geocoding."""
+    """Resolve city name to (lat, lon, display_name) via Open-Meteo geocoding. None for a town it does not know; raises
+    when it does not answer."""
     url = "https://geocoding-api.open-meteo.com/v1/search"
     # Encoded: « Saint-Jean-de-Luz & co », an accent or a space must not break the query
     params = {"name": city, "count": 1, "language": "fr"}
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=5)) as r:
-                if r.status != 200:
-                    return None
-                data = await r.json()
-                results = data.get("results", [])
-                if not results:
-                    return None
-                loc = results[0]
-                return loc["latitude"], loc["longitude"], loc["name"]
-    except Exception as e:
-        logger.error(f"Geocoding error: {e}")
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=5)) as r:
+            r.raise_for_status()
+            results = (await r.json()).get("results")
+    if not results:
         return None
+    loc = results[0]
+    return loc["latitude"], loc["longitude"], loc["name"]
 
 
 async def get_weather(location: str = "", home: Optional[dict] = None) -> str:
@@ -71,7 +69,11 @@ async def get_weather(location: str = "", home: Optional[dict] = None) -> str:
     No location means the home, as configured in Home Assistant."""
     city = (location or "").strip()
     if city:
-        geo = await _geocode(city)
+        try:
+            geo = await _geocode(city)
+        except Exception as e:  # not « Ville Paris introuvable », the network down
+            logger.error(f"Geocoding error: {e!r}")
+            return _error("API météo indisponible")
         if not geo:
             return _error(f"Ville {city} introuvable")
         lat, lon, display_name = geo

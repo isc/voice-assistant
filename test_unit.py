@@ -8449,5 +8449,15 @@ class TestConnectWithoutStates(unittest.IsolatedAsyncioTestCase):
             await client.close()
 
 
+class TestWeather(unittest.IsolatedAsyncioTestCase):
+    async def test_the_network_down_is_no_unknown_town(self):
+        from weather import get_weather
+
+        with patch("weather.aiohttp.ClientSession.get", side_effect=OSError("unreachable")):
+            self.assertIn("API météo indisponible", await get_weather("Paris"))
+        with patch("weather._geocode", AsyncMock(return_value=None)):
+            self.assertIn("Ville Nulle introuvable", await get_weather("Nulle"))
+
+
 if __name__ == "__main__":
     unittest.main()
