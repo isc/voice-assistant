@@ -458,6 +458,18 @@ def _failure(result: Optional[str]) -> Optional[str]:
     return result if result and _NOTHING_DONE.search(result) else None
 
 
+def _changed_something(history: list[dict]) -> bool:
+    """Whether a call of these turns did something: no read, no call refused or failed."""
+    results = {m["tool_call_id"]: m["content"] for m in history if m["role"] == "tool"}
+    return any(
+        tc["function"]["name"] not in _READS | {"end_conversation"}
+        and tc["id"] in results
+        and not _NOTHING_DONE.search(results[tc["id"]])
+        for m in history
+        for tc in m.get("tool_calls") or ()
+    )
+
+
 def _mark_outcome(tc_entry: dict, result: str) -> None:
     """What the web app reads of a call in the log: that it did nothing, by its error or its result, else
     whether a shortcut may run it again."""
@@ -3036,7 +3048,8 @@ class VoiceAssistantServer:
     async def process_with_llm(self, api: Optional[APIClient], text: str, dry_run: bool = False) -> Optional[str]:
         """LLM via OpenAI-compatible API (local Ollama or cloud provider): the reply, None when it gave none; and
         `OTHER_VOICE`, nothing to say, only to the satellite's pipeline, which alone sets `_other_voice` (AD-134)."""
-        from llm import chat_completion, claims_change, claims_completed_action, promises_action, without_promises
+        from llm import chat_completion, claims_change, claims_completed_action
+        from llm import promises_action, tells_what_was_done, without_promises
 
         self._dry_run = dry_run
         logger.info(f'LLM input: "{text}"')
@@ -3117,12 +3130,15 @@ class VoiceAssistantServer:
         # on became « Désolé, je n'ai pas réussi à faire ça » (2026-11-15)
         said_before = {m["content"].strip() for m in conversation.history if m["role"] == "assistant" and m.get("content")}
 
+        # Asked about an earlier turn that changed something, it tells the truth: « j'ai modifié ton rendez-vous » (AD-147)
+        asked, changed_before = text, _changed_something(conversation.history)
+
         def unbacked(text) -> Optional[str]:
             """What a reply says that no call of this turn backs, as _CHALLENGES names it, else None."""
             calls = self._last_tool_calls
             if any(tc.get("failed") for tc in calls) and promises_action(text):
                 return "promise"
-            if text in said_before:
+            if text in said_before or (changed_before and tells_what_was_done(asked, text)):
                 return None
             if not calls:
                 return "no call" if claims_completed_action(text) else None

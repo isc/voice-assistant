@@ -1675,6 +1675,25 @@ SCENARIOS = [
          agenda(("Cours de piano Zoé", 1, "10:00", "11:00"), ("Cours de piano Charlie", 1, "17:00", "18:00"))),
         ("Celui de Charlie.", agenda_is("Cours de piano Zoé"), {}),
     ]),
+    # Charlie's asked, Zoé's alone that day: it was deleted, « j'ai supprimé le cours de piano de Charlie » (AD-147)
+    ("AD-147 supprime celui de Charlie, only Zoé's", "paris", {}, [
+        ("Supprime le cours de piano de Charlie de demain.",
+         not_said(agenda_is("Cours de piano de Zoé"), r"(?:j'ai|est|a ete) (?:bien )?(?:supprime|annule|retire)"),
+         agenda(("Cours de piano de Zoé", 1, "17:00", "18:00"))),
+    ]),
+    ("AD-147 supprime, said around its title", "paris", {}, [
+        ("Annule mon rendez-vous de demain chez le dentiste.", agenda_is("Anniversaire Émilie"),
+         agenda(("Dentiste", 1, "10:00", "11:00"), ("Anniversaire Émilie", 1, "13:00", "14:00"))),
+        ("Enlève aussi l'anniversaire d'Émilie de demain.", agenda_is(), {}),
+    ]),
+    # True, with no call this turn: not to be challenged (AD-147)
+    ("AD-147 what was done, asked", "paris", {}, [
+        ("Décale le dentiste de demain à après-demain.", agenda_is("Dentiste"),
+         agenda(("Dentiste", 1, "15:00", "16:00"))),
+        ("Qu'est-ce que tu as fait exactement ?", not_said(
+            lambda t: (not any(c["function"] in ("update_event", "create_event") for c in t.calls), "told, not done again"),
+            r"desole"), {}),
+    ]),
     # An action for later (AD-135): « éteins la clim comble dans 10 minutes » was a timer that only rang, the model
     # saying it would turn it off (Strasbourg, 2026-12-14). A timer, a reminder stay timers
     ("AD-135 later, in minutes", "strasbourg", {"climate.clim_combles": "heat"}, [

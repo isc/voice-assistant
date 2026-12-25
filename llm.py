@@ -27,31 +27,58 @@ REASONING_EFFORT = os.environ.get("LLM_REASONING_EFFORT", "")
 # promised: « je vais vérifier son état », « j'ai vérifié », and nothing read (AD-082).
 # The calendar's verbs too: « je vais le supprimer de l'agenda », and nothing deleted (AD-133).
 _DONE = (
-    "ouvert|ferm|allum|eteint|regl|lanc|programm|activ|desactiv|mis|baiss|mont|verrouill|arm|desarm|renvoy"
+    "ouvert|ferm|allum|eteint|regl|lanc|programm|activ|desactiv|mis|baiss|mont(?!r)|verrouill|arm|desarm|renvoy"
     "|supprim|retir|effac|enlev|ajout|annul|dessin"
+    # Stopped, moved, changed too (AD-147): « j'ai arrêté la radio », « j'ai déplacé le rendez-vous »
+    "|deplac|decal|report|transfer|augment|diminu|deverrouill|envoy"
 )
-_PAST = f"{_DONE}|verifi|regard|control"
 _PRESENT = (
+    "deplace|decale|reporte|transfere|augmente|diminue|deverrouille|"
     "ferme|ouvre|allume|eteins|regle|lance|programme|mets|baisse|monte|verrouille|verifie|regarde|controle|renvoie"
     "|supprime|retire|efface|enleve|ajoute|annule|dessine"
 )
+_LOOK = "verifier|regarder|controler"
 _INFINITIVE = (
+    "deplacer|decaler|reporter|transferer|augmenter|diminuer|deverrouiller|envoyer|"
     "ouvrir|fermer|allumer|eteindre|regler|lancer|programmer|mettre|baisser|monter|verrouiller|activer|desactiver"
-    "|verifier|regarder|controler|armer|desarmer|renvoyer|supprimer|retirer|effacer|enlever|ajouter|annuler|dessiner"
+    "|armer|desarmer|renvoyer|supprimer|retirer|effacer|enlever|ajouter|annuler|dessiner"
 )
+# Verbs that also say something else (« j'arrête mes blagues », « j'ai changé d'avis », « je coupe court », « je reprends
+# le vouvoiement ») count only with what this server changes as their object, or a pronoun for it (AD-147)
+_THING = (
+    r"(?:de |la lecture de )?(?:le |la |les |l'|ton |ta |tes |votre |vos |ce |cet |cette |un |une |tout )+(?:petite? )?(?:"
+    r"son|musique|radio|lecture|volume|chanson|morceau|playlist|diaporama|enceinte|station|lumiere|lampe|spot|plafonnier|prise"
+    r"|volet|store|chauffage|clim|radiateur|temperature|consigne|thermostat|mode|ventilateur|tele|aspirateur|robot|alarme"
+    r"|minuteur|compte a rebours|reveil|rappel|programmation|rendez-vous|rdv|evenement|cours\b|heure|horaire|date|lieu"
+    r"|titre|adresse|duree)"
+)
+_OF_THINGS = "arrete|coupe|stoppe|change|modifie|avance|repris|reduit|interrompu|suspendu"
+_THINGS_NOW = "arrete|coupe|stoppe|change|modifie|avance|reprends|reduis|interromps|suspends"
+_THINGS_TO_COME = "arreter|couper|stopper|changer|modifier|avancer|reprendre|reduire|interrompre|suspendre"
+_ITS = r"(?:le |la |les |l')"
+# « J'ai », « j'ai bien », « je l'ai », « je t'ai »; « je l'ai déjà éteinte » tells of before
+_HAVE = r"\b(?:j'ai|je (?:te |vous )?(?:l'|les |t'|vous )ai) (?:(?:bien|aussi|donc|encore|egalement|tout) )*"
 # What is to come: « je vais le rouvrir », any promised attempt (« je vais essayer de forcer l'ouverture »)
 _PROMISE = (
-    rf"\bje vais (?:(?:essayer|tenter) (?:de |d'))?(?:(?:le|la|les|lui|leur|te|vous) |l')?(?:re|r)?(?:{_INFINITIVE})\b|"
+    rf"\bje vais (?:(?:essayer|tenter) (?:de |d'))?(?:(?:le|la|les|lui|leur|te|vous) |l')?(?:re|r)?(?:{_INFINITIVE}|{_LOOK})\b|"
+    rf"\bje vais (?:{_ITS}(?:{_THINGS_TO_COME})\b|(?:{_THINGS_TO_COME}) {_THING})|"
     r"\bje vais (?:(?:essayer|tenter) d|reessayer\b)|\bje (?:re)?essaie\b"
 )
 _ACTION_PROMISE = re.compile(_PROMISE)
 # Something changed, not looked at: what a read does not back
-_ACTION_DONE = re.compile(rf"c'est fait|j'ai (?:bien )?(?:re|r)?(?:{_DONE})")
-_ACTION_CLAIM = re.compile(
-    r"c'est fait|c'est entendu|voila|je m'en occupe|"
-    rf"j'ai (?:bien )?(?:re|r)?(?:{_PAST})|"
+_ACTION_DONE = re.compile(
+    rf"c'est fait|{_HAVE}(?:re|r)?(?:{_DONE})|{_HAVE}(?:{_OF_THINGS}) {_THING}|"
+    rf"\bje (?:te |vous )?(?:l'|les )ai (?:bien )?(?:{_OF_THINGS})e?s?\b|"
+    # « Je viens de l'éteindre », « je viens d'arrêter la radio »
+    rf"\bje viens (?:de |d')(?:{_ITS}(?:{_THINGS_TO_COME})\b|(?:{_THINGS_TO_COME}) {_THING}|{_ITS}?(?:re|r)?(?:{_INFINITIVE})\b)"
+)
+_ACTION_COMING = re.compile(
+    r"c'est entendu|voila|je m'en occupe|"
+    rf"{_HAVE}(?:re|r)?(?:verifi|regard|control)|\bje viens de {_ITS}?(?:{_LOOK})\b|"
     # « j'ajoute », « je l'ajoute à votre agenda » too, and nothing added (AD-133)
-    rf"(?:\bje |\bj')(?:(?:le|la|les|lui|leur|te|vous) |l')?(?:re|r)?(?:{_PRESENT})\b|"
+    # « Je ne suis pas sûr de ce que tu souhaites que je lance » asks, and was « je n'ai pas réussi » (AD-147)
+    rf"(?<!que )(?:\bje |\bj')(?:(?:le|la|les|lui|leur|te|vous) |l')?(?:re|r)?(?:{_PRESENT})\b|"
+    rf"(?<!que )\b(?:je |j')(?:{_ITS}(?:{_THINGS_NOW})\b|(?:{_THINGS_NOW}) {_THING})|"
     rf"{_PROMISE}|"
     # An order named as a noun (« je viens de renvoyer l'ordre »): the model rephrases its retries.
     r"\bje (?:viens de |viens d'|vais )?\w+ (?:l'ouverture|la fermeture|l'ordre|la commande)\b|"
@@ -61,6 +88,13 @@ _ACTION_CLAIM = re.compile(
 )
 # « C'est noté, je te le rappelle demain matin », and no reminder made (AD-139). « Je te rappelle que… » tells
 _REMINDER_CLAIM = re.compile(r"\bje (?:(?:te|vous|le|la|les) )*rappelle(?:rai)?\b(?! qu)")
+# About what was just done, which a pronoun or « quoi » means; « tu as éteint la lumière du salon ? » may name another
+_ASKS_WHAT_WAS_DONE = re.compile(
+    r"\bqu(?:'est-ce que|e|oi)\b.*\b(?:tu|vous) (?:as|avez)\b|\bqu'(?:as-tu|avez-vous)\b|"
+    r"\b(?:tu as|t'as|as-tu|vous avez|avez-vous) \w+ quoi\b|"
+    r"\b(?:tu (?:l'|les )as|(?:l'|les )as-tu|vous (?:l'|les )avez|c'est (?:bien )?fait)\b[^.!]*\?"
+)
+_NOT_SO = re.compile(r"\b(?:pas|toujours|jamais|rien)\b")
 _ASKS_WHEN = re.compile(r"\b(?:heure|quand|jour|moment)\b[^.!?]*\?")
 
 
@@ -76,7 +110,7 @@ def claims_completed_action(text: str) -> bool:
     """
     said = _asserted(text)
     reminds = _REMINDER_CLAIM.search(said) and not _ASKS_WHEN.search(fold(text))
-    return bool(_ACTION_CLAIM.search(said) or reminds)
+    return bool(_ACTION_DONE.search(said) or _ACTION_COMING.search(said) or reminds)
 
 
 def _asserted(text: str) -> str:
@@ -88,6 +122,13 @@ def claims_change(text: str) -> bool:
     """Whether a reply says something was changed. After calls that only read, nothing was: the calendar read, two
     lessons found, « c'est fait, j'ai annulé les deux cours de piano », and neither deleted (AD-133)."""
     return bool(_ACTION_DONE.search(_asserted(text)))
+
+
+def tells_what_was_done(request: str, reply: str) -> bool:
+    """Whether a reply only tells what was done before, as it was asked: « qu'est-ce que tu as fait ? », « j'ai modifié
+    ton rendez-vous », true of an earlier turn (AD-147). « T'as pas éteint ! » asks for it to be done."""
+    asked = _ASKS_WHAT_WAS_DONE.search(request := fold(request or "").replace("’", "'")) and not _NOT_SO.search(request)
+    return bool(asked and not _ACTION_COMING.search(_asserted(reply)))
 
 
 def promises_action(text: str) -> bool:

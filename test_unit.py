@@ -61,7 +61,7 @@ from images import Picture, is_about
 import photos
 from photos import Immich, Photo, Slideshow, period, summary
 import llm
-from llm import claims_completed_action, get_tool_definitions
+from llm import claims_change, claims_completed_action, get_tool_definitions
 from places import week
 from recordings import Recordings
 from review.collect import NOISE, interactions, of_reviewed, reviewed
@@ -782,6 +782,52 @@ class TestActionClaimDetection(unittest.TestCase):
             "J'ouvre le volet.",
         ]:
             self.assertTrue(claims_completed_action(text), text)
+
+    def test_claims_of_stopping_moving_changing(self):
+        """« J'ai arrêté la radio », « j'ai déplacé le rendez-vous » went unchallenged (AD-147)."""
+        for text in (
+            "J'ai arrêté la radio.", "D'accord, j'ai arrêté la lecture.", "J'ai déplacé le rendez-vous à mardi.",
+            "J'ai décalé ton rendez-vous chez le dentiste.", "Je l'ai coupée à nouveau pour toi.", "J'ai coupé le son.",
+            "J'ai bien modifié l'heure du dentiste.", "Je les ai éteintes.", "Je t'ai mis un rappel pour demain.",
+            "Je viens de l'éteindre pour toi.", "Je viens d'arrêter la radio.", "Je viens d'ouvrir les volets.",
+            "J'arrête la musique.", "Je coupe le chauffage.", "Je l'arrête.", "Je déplace le rendez-vous à mardi.",
+            "Je vais arrêter la radio.", "Je vais l'arrêter tout de suite.", "Je vais décaler le dentiste.",
+            "J'ai augmenté le volume.", "J'ai repris la lecture.",
+        ):  # fmt: skip
+            self.assertTrue(claims_completed_action(text), text)
+        for text in ("J'ai déplacé le rendez-vous.", "J'ai arrêté la radio.", "Je l'ai modifié.", "Je viens de l'éteindre."):
+            self.assertTrue(claims_change(text), text)  # after a read too
+        for text in ("Je viens de vérifier, la radio est coupée.", "J'ai trouvé deux rendez-vous."):
+            self.assertFalse(claims_change(text), text)
+
+    def test_the_same_verbs_said_of_something_else(self):
+        for text in (
+            "D'accord, j'arrête mes blagues.", "J'arrête de vous embêter.", "D'accord, j'arrête tout.",
+            "Je m'arrête là.", "Pas de souci, je change de sujet.", "J'ai changé d'avis.",
+            "Je reprends le vouvoiement dès maintenant.", "J'ai bien noté que vous rentrez le vendredi.",
+            "Je les affiche sur l'écran de la maison.", "La radio est arrêtée.", "Je l'ai déjà éteinte.",
+            "Je ne suis pas sûr de ce que tu souhaites que je lance.", "Dis-moi si tu veux que j'arrête la radio.",
+            "Je ne l'ai pas arrêtée.", "Je n'ai pas déplacé le rendez-vous.", "Je t'ai montré la tour Eiffel.",
+            "Je peux déplacer le rendez-vous si tu veux.", "Veux-tu que j'arrête la radio ?", "Ton rendez-vous est décalé.",
+            "J'ai essayé d'éteindre les spots, mais ils étaient déjà éteints.", "Je ne peux pas transférer le son.",
+        ):  # fmt: skip
+            self.assertFalse(claims_completed_action(text), text)
+
+    def test_what_was_done_told_when_asked(self):
+        from llm import tells_what_was_done
+
+        told = "J'ai modifié ton rendez-vous chez le dentiste."
+        for asked in (
+            "Qu'est-ce que tu as fait exactement ?", "Tu l'as bien déplacé ?", "T'as éteint quoi au juste ?",
+            "Tu les as éteintes ?", "C'est fait ?", "Qu’as-tu changé ?",
+        ):  # fmt: skip
+            self.assertTrue(tells_what_was_done(asked, told), asked)
+            self.assertFalse(tells_what_was_done(asked, "Je vais le déplacer."), asked)
+        for asked in (
+            "Décale le dentiste.", "Tu l'as pas éteinte ?", "T'as pas éteint la table à manger.", "Tu peux l'éteindre ?",
+            "Tu as éteint la lumière du salon ?", "", None,
+        ):  # fmt: skip
+            self.assertFalse(tells_what_was_done(asked, told), asked)
 
     def test_a_reminder_said_made(self):
         """« C'est noté, je te le rappelle demain matin », and no event made (AD-139); not what it tells or asks."""
@@ -4042,6 +4088,31 @@ class TestCalendarEvents(unittest.IsolatedAsyncioTestCase):
         await self.client.delete_event("le cours de piano", "2026-10-20", made=["zoe"])  # as well named: its own
         self.assertEqual(self.deleted, ["charlie", "zoe"])
 
+    async def test_deleted_only_when_every_word_is_its_title_s(self):
+        """« Cours de piano de Charlie » deleted Zoé's, alone that day (AD-147); a change still takes most words."""
+        self.items[:] = [{**self.items[0], "id": "zoe", "summary": "Cours de piano de Zoé"}]
+        for named in ("Cours de piano de Charlie", "le cours de piano de 9h", "Cours de violon de Zoé"):
+            error = json.loads(await self.client.delete_event(named, "2026-10-20"))["error"]
+            self.assertTrue(error.startswith("Rien n'a été fait"), named)
+            self.assertIn("Cours de piano de Zoé", error)  # what was found, said
+        self.assertEqual(self.deleted, [])
+        await self.client.update_event("Cours de piano de Charlie", "2026-10-20", location="Ici")
+        self.assertEqual(len(self.patched), 1)
+
+    async def test_deleted_however_it_is_said(self):
+        for title, *said in (
+            ("Cours de piano de Zoé", "le cours de piano de Zoé", "mon cours de piano", "le piano", "les cours de piano"),
+            ("Anniversaire Émilie", "l'anniversaire d'Émilie", "l'anniversaire d’Emilie de mardi prochain"),
+            ("Dentiste", "mon rendez-vous chez le dentiste", "le rdv dentiste du 20 octobre", "Dentiste demain"),
+            ("Vacances scolaire vendredi midi", "les vacances scolaires", "Vacances scolaire vendredi midi"),
+            ("RDV Dr. Martin", "le rendez-vous avec le Dr Martin"), ("Déjeuner avec Paul", "notre déjeuner avec Paul"),
+        ):  # fmt: skip
+            for named in said:
+                self.items[:] = [{**self.items[0], "id": "x", "summary": title}]
+                self.deleted.clear()
+                await self.client.delete_event(named, "2026-10-20")
+                self.assertEqual(self.deleted, ["x"], named)
+
     async def test_whole_days_moved_stay_so(self):
         self.items.append({"id": "ski", "summary": "Vacances au ski", "start": {"date": "2026-10-20"},
                            "end": {"date": "2026-10-28"}})  # fmt: skip
@@ -4710,6 +4781,33 @@ class TestLLMLoop(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.ask(text="tu peux me redonner ta réponse ?"), done)
         self.assertEqual(self.completion.await_count, 1)  # not challenged
         self.assertEqual(self.server.conversation.history[-1]["content"], done)
+
+    async def test_what_was_done_told_when_asked_is_no_unbacked_claim(self):
+        """« Qu'est-ce que tu as fait ? », « j'ai modifié ton rendez-vous », true (AD-147); false with nothing done."""
+        call = {"id": "c1", "function": {"name": "update_event", "arguments": '{"event": "Dentiste"}'}}
+        said = {"role": "assistant", "content": "J'ai modifié le rendez-vous chez le dentiste."}
+        for result, challenges in (('{"status": "updated"}', 0), ('{"error": "Rien n\'a été fait"}', 1)):
+            self.server.conversation.history = [
+                {"role": "user", "content": "Décale le dentiste."},
+                {"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": "c1", "content": result},
+                {"role": "assistant", "content": "Voilà pour le dentiste."},
+            ]
+            self.server.conversation.last_time = time.time()  # not expired
+            self.replies = [dict(said), {"role": "assistant", "content": "Rien n'a changé."}]
+            reply = await self.ask(text="Qu'est-ce que tu as fait ?")
+            self.assertEqual(self.completion.await_count, 1 + challenges)
+            self.assertEqual(reply, "Rien n'a changé." if challenges else said["content"])
+
+    async def test_a_radio_said_stopped_with_no_call_is_challenged(self):
+        call = {"id": "c1", "function": {"name": "stop_media", "arguments": "{}"}}
+        self.replies = [
+            {"role": "assistant", "content": "C'est bon, j'ai arrêté la radio."},
+            {"role": "assistant", "content": "", "tool_calls": [call]},
+            {"role": "assistant", "content": "J'ai arrêté la radio."},
+        ]
+        await self.ask(text="Arrête la radio.")
+        self.assertEqual([c["function"] for c in self.server._last_tool_calls], ["stop_media"])
 
     async def test_dry_run_leaves_the_conversation_alone(self):
         """A test's « C'est fait » (never run) in the family's history made a real request call nothing (AD-047)."""

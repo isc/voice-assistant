@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from ha_client import fold, words
-from places import DAYS, _date, _relative
+from places import DAYS, MONTHS, _date, _relative
 from timer import _format_remaining
 
 try:
@@ -350,15 +350,16 @@ class CalendarClient:
         return self._service.events().patch(calendarId="primary", eventId=event_id, body=body).execute()
 
     async def delete_event(self, event: str, date: str, made: list[str] | None = None) -> str:
-        """Delete one event, found on its day as update_event finds it: none goes when the words name several, or
-        none (AD-133). Of a repeated event, that day's alone. Google keeps it 30 days in the calendar's bin."""
+        """Delete one event, found on its day by every word that names it, where update_event takes most of them
+        (AD-147): none goes when they name several, or none (AD-133). Of a repeated event, that day's
+        alone. Google keeps it 30 days in the calendar's bin."""
         if not self._service:
             return _error("Agenda non disponible")
         try:
             day = datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=ZoneInfo(_time_zone()))
         except ValueError:
             return _error(f"Date invalide: {date} (format attendu: AAAA-MM-JJ)")
-        item = await self._one_event(event, day, made)
+        item = await self._one_event(event, day, made, in_full=True)
         if isinstance(item, str):
             return item
         try:
@@ -375,10 +376,12 @@ class CalendarClient:
         """Execute the events.delete API call (runs in thread)."""
         self._service.events().delete(calendarId="primary", eventId=event_id).execute()
 
-    async def _one_event(self, event: str, day: datetime, made: list[str] | None) -> dict | str:
+    async def _one_event(
+        self, event: str, day: datetime, made: list[str] | None, in_full: bool = False
+    ) -> dict | str:
         """The one event of that day a call names, or the error to answer it with: by the words of its title,
         those the conversation made (`made`) first among equals; when the call names none (« ce rendez-vous »), the
-        one it made that day."""
+        one it made that day. `in_full`, a title that lacks one of the words is another event's."""
         try:
             items = await self._items(day, day + timedelta(days=1))
         except Exception as e:
@@ -386,9 +389,10 @@ class CalendarClient:
             return _error("Erreur lors de la consultation de l'agenda")
 
         mine = [item for item in items if item["id"] in (made or ())]
-        unnamed = len(mine) == 1 and not _title_words(event)
+        naming = _naming_words(event, day) if in_full else _title_words(event)
+        unnamed = len(mine) == 1 and not naming
         # Its own first among equals only: « Cours de piano de Zoé », just made, went for « Cours de piano de Charlie »
-        named = _matching(items, event)
+        named = _named_in_full(items, naming) if in_full else _matching(items, event)
         found = [item for item in named if item in mine] or named or (mine if unnamed else [])
         if len(found) == 1:
             return found[0]
@@ -398,11 +402,17 @@ class CalendarClient:
         which = f"« {event} » le {_format_date_fr(day)}"
         if found:
             return _error(f"Rien n'a été fait : plusieurs événements {which} : {listed}")
-        return _error(f"Rien n'a été fait : aucun événement {which}. Ce jour-là : {listed or 'aucun'}")
+        nothing = f"Rien n'a été fait : aucun événement {which}. Ce jour-là : {listed or 'aucun'}"
+        # The titles read, the model must not delete another by itself (AD-147)
+        return _error(nothing + (". Dis-le et demande si c'est bien celui-là" if in_full and items else ""))
 
 
 # Words that name no event: « Déjeuner avec Marc » is not « Déjeuner avec Clémence » for its « avec »
 _FILLER = {"avec", "chez", "pour", "au", "aux", "et", "en", "a", "rendez", "vous", "rdv", "ce", "cet", "evenement"}
+
+
+def _singular(word: str) -> str:
+    return word[:-1] if len(word) > 2 and word[-1] in "sx" else word
 
 
 def _title_words(text: str) -> set[str]:
@@ -416,6 +426,24 @@ def _matching(items: list[dict], event: str) -> list[dict]:
     scores = [(len(words & _title_words(item.get("summary", ""))), item) for item in items]
     best = max((score for score, _ in scores), default=0)
     return [item for score, item in scores if score == best and 2 * score > len(words)]
+
+
+# Around a title in a request to delete it, naming no event: whose it is, its day, which the call gives apart
+_AROUND = {"l", "d", "mon", "ma", "me", "ton", "ta", "te", "votre", "vo", "notre", "no", "son", "sa", "se", "leur"}
+_AROUND |= {"cette", "celui", "prevu", "agenda", "calendrier", "dan", "demain", "apre", "aujourd", "hui", "prochain"}
+_AROUND |= {_singular(fold(word)) for word in (*DAYS, *MONTHS)}
+
+
+def _naming_words(event: str, day: datetime) -> set[str]:
+    """The words of a request that name the event to delete: « l'anniversaire d'Émilie de samedi », by two."""
+    return {_singular(word) for word in _title_words(event)} - _AROUND - {str(day.day), "1er"}
+
+
+def _named_in_full(items: list[dict], words: set[str]) -> list[dict]:
+    """The events whose titles hold every one of these words: « Cours de piano de Charlie » deleted Zoé's, alone
+    that day (AD-147)."""
+    titles = [({_singular(word) for word in _title_words(item.get("summary", ""))}, item) for item in items]
+    return [item for title, item in titles if words and words <= title]
 
 
 def _format_event(item: dict) -> dict:
