@@ -2584,6 +2584,11 @@ class TestShowImage(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result.startswith("Image affichée sur Google Home"), room)
             self.assertIn("image", call)  # in the app too, as what the screen shows
 
+    async def test_a_picture_ha_refuses_is_not_said_shown(self):
+        self.client.call_service.return_value = "Erreur lors du contrôle de Google Home"
+        _, result = await self.show({"query": "tour Eiffel"}, browser=None)
+        self.assertEqual(result, "Rien n'a été fait : Google Home n'a pas affiché l'image")
+
     async def test_a_room_the_screen_is_not_in(self):
         """« L'écran du salon » at Paris, whose Google Home is in the « Living Room »: the home's screen."""
         await self.show({"query": "tour Eiffel", "room": "salon"})
@@ -5246,6 +5251,13 @@ class TestStopMedia(SpotifySpeakers, unittest.IsolatedAsyncioTestCase):
         result = await self.server.execute_function("stop_media", {"room": "Google Home"})
         self.assertEqual(result, "Erreur lors du contrôle de Google Home")
         self.assertTrue(_NOTHING_DONE.search(result))  # the page shows it failed
+
+    async def test_a_volume_ha_refuses_is_not_said_set(self):
+        self.server.ha_client.call_service.return_value = "Impossible de contacter Home Assistant"
+        for tool, args in (("set_volume", {"level": 30}), ("change_volume", {"direction": "up"}),
+                           ("change_volume", {"direction": "down"})):  # fmt: skip
+            result = await self.server.execute_function(tool, {"room": "Google Home", **args})
+            self.assertEqual(result, "Impossible de contacter Home Assistant", (tool, args))
 
     async def test_stop_everywhere_stops_the_speaker_playing(self):
         await self.server.execute_function("play_radio", {"station": "france inter", "room": "Sonos"})

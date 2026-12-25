@@ -452,6 +452,12 @@ def _said_in(arguments: dict, *keys: str) -> dict[str, str]:
     return {key: value for key in keys if isinstance(value := arguments.get(key), str)}
 
 
+def _failure(result: Optional[str]) -> Optional[str]:
+    """A media command's result when it says nothing was done; None once Home Assistant took it, or for the
+    satellite, which says nothing back."""
+    return result if result and _NOTHING_DONE.search(result) else None
+
+
 def _mark_outcome(tc_entry: dict, result: str) -> None:
     """What the web app reads of a call in the log: that it did nothing, by its error or its result, else
     whether a shortcut may run it again."""
@@ -2334,8 +2340,8 @@ class VoiceAssistantServer:
 
         if function_name == "stop_media":
             result = await self._media_command(target, MediaPlayerCommand.STOP, ha_service="media_stop")
-            if result and _NOTHING_DONE.search(result):
-                return result  # HA refused: not « Lecture arrêtée », the music going on
+            if failed := _failure(result):
+                return failed  # HA refused: not « Lecture arrêtée », the music going on
             if self.site.radio and self.site.radio[0] == target:
                 self.site.radio = None
             if target[0] == "ha":
@@ -2347,18 +2353,21 @@ class VoiceAssistantServer:
             if level is None:
                 return "Niveau de volume manquant"
             level = max(0, min(100, int(level)))
-            await self._media_set_volume(target, level)
+            if failed := await self._media_set_volume(target, level):
+                return failed
             self._after_media_change(target)
             return f"Volume à {level} pour cent"
 
         if function_name == "change_volume":
             direction = arguments.get("direction", "up")
             if direction == "up":
-                await self._media_command(target, MediaPlayerCommand.VOLUME_UP, ha_service="volume_up")
+                result = await self._media_command(target, MediaPlayerCommand.VOLUME_UP, ha_service="volume_up")
                 label = "Plus fort"
             else:
-                await self._media_command(target, MediaPlayerCommand.VOLUME_DOWN, ha_service="volume_down")
+                result = await self._media_command(target, MediaPlayerCommand.VOLUME_DOWN, ha_service="volume_down")
                 label = "Moins fort"
+            if failed := _failure(result):
+                return failed
             self._after_media_change(target)
             return label
 
@@ -2634,7 +2643,7 @@ class VoiceAssistantServer:
             media_content_type=content_type,
             **extra,
         )
-        return result if _NOTHING_DONE.search(result) else None
+        return _failure(result)
 
     async def _radio_failed(self, target: tuple[str, str], station: str, url: str) -> Optional[str]:
         """A radio started on a speaker, None once it plays; else what to say. Strasbourg, 2026-12-16: HA did not
@@ -2662,8 +2671,8 @@ class VoiceAssistantServer:
             return await ha_client.call_service("media_player", ha_service, ident)
         return None
 
-    async def _media_set_volume(self, target: tuple[str, str], level: int) -> None:
-        """Set absolute volume (0-100) on the target speaker."""
+    async def _media_set_volume(self, target: tuple[str, str], level: int) -> Optional[str]:
+        """Set absolute volume (0-100) on the target speaker: HA's result when it says nothing was done, else None."""
         kind, ident = target
         if kind == "esp":
             api = self.devices.get(ident)
@@ -2671,13 +2680,14 @@ class VoiceAssistantServer:
             if api and key is not None:
                 logger.info(f"ESP media_player_command: volume={level}% on {ident} (key={key})")
                 api.media_player_command(key, volume=level / 100.0)
-            return
-        await self.ha_client.call_service(
+            return None
+        result = await self.ha_client.call_service(
             "media_player",
             "volume_set",
             ident,
             volume_level=level / 100.0,
         )
+        return _failure(result)
 
     # === SCREEN ===
 
@@ -2713,7 +2723,8 @@ class VoiceAssistantServer:
             shown = f"une photo trouvée par mots-clés, titrée « {picture.caption} »"
         if not screen:
             return _pictures_shown(f"Image affichée {IN_APP} : {shown}")
-        await self._media_play_url(("ha", screen), picture.url, picture.content_type)
+        if await self._media_play_url(("ha", screen), picture.url, picture.content_type):
+            return f"Rien n'a été fait : {self._speaker_name(('ha', screen))} n'a pas affiché l'image"
         return f"Image affichée sur {self.ha_client.entities[screen]['friendly_name']} : {shown}"
 
     async def _draw_image(self, arguments: dict, call: dict) -> str:
