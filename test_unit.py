@@ -6287,6 +6287,9 @@ class TestTimers(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(manager.matching("minuteur"), [])  # a name none has, seven timers: which one?
         self.assertEqual(len(manager.matching("minuteurs", every=True)), 7)
         self.assertEqual(len(manager.matching(None, "pas une heure", every=True)), 7)
+        # An action, by the hour the prompt gives it (AD-135)
+        action = manager.start_timer(3600, "éteindre Clim", AsyncMock(), action={"call": {}, "request": {}})
+        self.assertIn(action, manager.matching(None, datetime.fromtimestamp(action.fire_at).strftime("%H:%M"), every=True))
 
     async def test_a_cancel_says_what_is_left(self):
         """« J'ai annulé toutes les alarmes restantes » was said with three still set (2026-12-11, AD-126)."""

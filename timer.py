@@ -129,7 +129,9 @@ class TimerManager:
         if at:
             with contextlib.suppress(ValueError):  # not an hour: every hour
                 hour = parse_time(str(at))
-                chosen = [t for t in chosen if t.target_time and parse_time(t.target_time) == hour]
+                # An action's too, whose hour the prompt gives as due_at (AD-135)
+                due = {t.id: due_at(t) if t.action else t.target_time for t in chosen}
+                chosen = [t for t in chosen if due[t.id] and parse_time(due[t.id]) == hour]
         if every or len(chosen) <= 1:
             return chosen
         return chosen[:1] if named else []
