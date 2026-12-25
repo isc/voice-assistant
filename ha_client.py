@@ -878,16 +878,22 @@ class HAClient:
         self, name: str, room: str | None = None, domain_hints: list[str] | None = None
     ) -> list[str]:
         """Resolve entity name, expanding room groups and generic names into multiple entity_ids."""
-        # « lumière du salon » with no room: a generic word, then where (« du salon et de la cuisine »: both)
+        # A device so named whole is that one, its name neither split here nor read as a list below
         words = normalize(name).split()
-        if not room and len(words) > 1 and words[0] in self._GENERIC_NAMES:
+        named_whole = any(
+            normalize(info["friendly_name"]).split() == words
+            for info in self.entities.values()
+            if not domain_hints or info["domain"] in domain_hints
+        )
+        # « lumière du salon » with no room: a generic word, then where (« du salon et de la cuisine »: both). « Volet
+        # Cuisine Évier » moved the kitchen's two shutters, and « Lampe de chevet Ivan » was found nowhere
+        if not room and not named_whole and len(words) > 1 and words[0] in self._GENERIC_NAMES:
             name, room = words[0], " ".join(words[1:])
         # Several names in one, each a device of the same room: gemma sent « éteins les lumières de la salle de bain de
-        # Zoé » as `Douche, Lavabo` 2 times of 5, read whole, and one light of two went off (AD-125). A device so named
-        # whole stays that one; none is at either home
+        # Zoé » as `Douche, Lavabo` 2 times of 5, read whole, and one light of two went off (AD-125)
         whole = normalize(name)
         parts = [part.strip() for part in _LIST.split(name) if normalize(part)]
-        if len(parts) > 1 and not any(normalize(info["friendly_name"]) == whole for info in self.entities.values()):
+        if len(parts) > 1 and not named_whole:
             found = (eid for part in parts for eid in self.resolve_all_entities(part, room, domain_hints))
             return list(dict.fromkeys(found))
         # Generic name (e.g. "volet" -> all shutters in the room), with its cover sub-kind

@@ -8374,5 +8374,31 @@ class TestCalendarAtStartup(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attempts, 2)  # and again until it answers
 
 
+class TestNamedWhole(unittest.TestCase):
+    """A device's whole name that begins with a kind's word (« Volet Cuisine Évier ») is that device."""
+
+    def setUp(self):
+        self.client = make_client()
+
+        def add(eid, name, area):
+            self.client.areas[area] = area
+            self.client.entities[eid] = {"friendly_name": name, "domain": eid.split(".")[0], "state": "off",
+                                         "attributes": {}, "area_id": area, "area_name": area}  # fmt: skip
+
+        add("cover.sink", "Volet Cuisine Évier", "Cuisine")
+        add("cover.hob", "Volet Cuisine Plaques", "Cuisine")
+        add("switch.bedside", "Lampe de chevet Ivan", "Chambre parents")
+
+    def test_without_a_room(self):
+        self.assertEqual(self.client.resolve_all_entities("Volet Cuisine Évier", None, ["cover"]), ["cover.sink"])
+        self.assertEqual(
+            self.client.resolve_all_entities("Lampe de chevet Ivan", None, ["light", "switch"]), ["switch.bedside"]
+        )
+
+    def test_a_kind_and_its_room_still_are(self):
+        found = self.client.resolve_all_entities("les volets de la cuisine", None, ["cover"])
+        self.assertEqual(set(found), {"cover.sink", "cover.hob"})
+
+
 if __name__ == "__main__":
     unittest.main()
