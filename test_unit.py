@@ -2104,6 +2104,11 @@ class TestVacuumSchedules(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.run_tool("show"), f"Programmations de l'aspirateur : {self.words()}.")
         self.assertEqual(self.robot.sent, [])
 
+    async def test_another_hour_than_the_day_s_only_one(self):
+        said = await self.run_tool("remove", day="vendredi", time="14:00")
+        self.assertIn("pas de programmation le vendredi à cette heure", said)
+        self.assertEqual(self.robot.sent, [])
+
     async def test_a_room_left_out_of_one_day(self):
         """« Le lundi, pas la chambre de Zoé »: Monday split off Monday and Thursday, the whole flat but hers."""
         said = await self.run_tool("change", day="lundi", except_room="chambre de Zoé")
@@ -8452,6 +8457,37 @@ class TestConnectWithoutStates(unittest.IsolatedAsyncioTestCase):
             client = HAClient(str(server.make_url("")).rstrip("/"), "token", "", {})
             self.assertFalse(await client.connect())
             await client.close()
+
+
+class TestReviewCollect(unittest.TestCase):
+    def test_in_the_order_said(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            day = Path(tmp) / "recordings" / "2026-12-06"
+            day.mkdir(parents=True)
+            (day / "220000_000.json").write_text('{"transcript": "late"}')
+            (Path(tmp) / "exchanges.json").write_text(
+                '[{"timestamp": "2026-12-06T08:00:00+01:00", "transcript": "early"}]'
+            )
+            self.assertEqual([e["transcript"] for e in interactions("2026-12-06", Path(tmp))], ["early", "late"])
+
+    def test_the_journal_of_the_family_s_day(self):
+        """charras is on UTC: each night missed the requests between midnight and one."""
+        from review.collect import journal
+
+        with patch("review.collect.subprocess.run", return_value=MagicMock(stdout="a line\n")) as run:
+            journal("2026-12-06", {""})
+        self.assertEqual(run.call_args.kwargs["env"]["TZ"], "Europe/Paris")
+
+    def test_whisper_failing_keeps_the_review_and_no_voice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "audio").mkdir()
+            (out / "audio" / "080000_000.wav").touch()
+            (out / "interactions.json").write_text("[]")
+            failed = nightly.subprocess.TimeoutExpired("transcrire", 1800)
+            with patch.object(nightly, "run", side_effect=[None, failed]), patch.dict(os.environ, {"USER": "x"}):
+                self.assertEqual(nightly.collect("2026-12-06", out), [])
+            self.assertFalse((out / "audio").exists())
 
 
 class TestWeather(unittest.IsolatedAsyncioTestCase):

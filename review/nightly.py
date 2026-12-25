@@ -119,7 +119,12 @@ def collect(day, out):
         # On the GPU only when the unit names a card (charras: the bottom one, home-infra charras/SETUP.md
         # §23); left to itself, CUDA takes the first, Ollama's and the voice server's (AD-053)
         cpu = [] if os.environ.get("CUDA_VISIBLE_DEVICES") else ["--cpu"]
-        done = run(str(TRANSCRIBE), *cpu, *map(str, wavs), timeout=1800)
+        try:
+            done = run(str(TRANSCRIBE), *cpu, *map(str, wavs), timeout=1800)
+        except (subprocess.SubprocessError, OSError) as ex:  # reviewed without it, the voices deleted all the same
+            print(f"Whisper : {ex} {getattr(ex, 'stderr', None) or ''}", file=sys.stderr)
+            shutil.rmtree(out / "audio")
+            return interactions
         print(done.stderr.strip(), file=sys.stderr)  # the device it ran on, and how long
         lines = done.stdout.splitlines()
         # One line per file, in order, each after a « == file » line when there are several
@@ -305,6 +310,8 @@ def ship(base):
     if outside:
         return Shipped(commits, warning=True, notes=[
             f"⚠️ Pas poussé : ces commits touchent {', '.join(outside)}, hors de ce qu'une nuit peut changer."])
+    # What Claude left uncommitted, stopped at its time limit: a rebase refuses it, told as a conflict
+    git("reset", "--quiet", "--hard")
     # main may have moved during the review
     git("fetch", "--quiet", "origin")
     if git("rebase", "--quiet", "origin/main", check=False).returncode:

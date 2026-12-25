@@ -11,6 +11,7 @@ The first household's alone: another's are read only if its own config.local.jso
   sudo review/collect.py 2026-10-21 /path/to/out ivan
 """
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -61,7 +62,15 @@ def interactions(day: str, folder: Path) -> list:
         merged.append({"source": "voice", "audio": audio, **details})
     # A development session's requests, sent from this machine, are not the family's (AD-100)
     merged = [entry for entry in merged if entry.get("source") != "test"]
-    return sorted(merged, key=lambda e: e.get("timestamp") or e.get("audio") or "")
+    return sorted(merged, key=_said_at)
+
+
+def _said_at(entry: dict) -> str:
+    """When a request was made, to sort by: the log's « 2026-10-21T08:00:00+02:00 », else its recording's name,
+    « 2026-10-21/080000_000.wav », written alike."""
+    if timestamp := entry.get("timestamp"):
+        return timestamp[:19]
+    return re.sub(r"/(\d\d)(\d\d)(\d\d)_.*", r"T\1:\2:\3", entry.get("audio") or "")
 
 
 def of_reviewed(line: str, households) -> bool:
@@ -75,6 +84,7 @@ def journal(day: str, households) -> str:
     lines = subprocess.run(
         ["journalctl", "-u", "voice-assistant", "--since", day, "--until", until, "--no-pager", "-o", "cat"],
         capture_output=True, text=True, check=True,
+        env={**os.environ, "TZ": "Europe/Paris"},  # the family's days, as the recordings': charras is on UTC
     ).stdout.splitlines()
     kept = (line for line in lines if not any(noise in line for noise in NOISE) and of_reviewed(line, households))
     return "\n".join(kept) + "\n"
