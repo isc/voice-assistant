@@ -103,10 +103,10 @@ def _without(client, entity_id: str, entry: dict, room: str) -> dict:
 def _the_day(entries: list[dict], plan: dict, day: int, at: Optional[str]) -> dict:
     """The entry of a day, split off one that covers others: « le lundi » of « lundi et jeudi »."""
     found = [entry for entry in entries if day in entry["start"]["day"]]
-    if at and len(found) > 1:
+    if at:  # a day's only one too: « supprime celle de vendredi à 14 h » deleted that of 9 h
         found = [entry for entry in found if (entry["start"]["hour"], entry["start"]["min"]) == time_of(at)]
     if not found:
-        raise Refusal(f"pas de programmation le {DAYS[day]}. {schedule_words(entries, plan)}")
+        raise Refusal(f"pas de programmation le {DAYS[day]}{' à cette heure' if at else ''}. {schedule_words(entries, plan)}")
     if len(found) > 1:
         raise Refusal(f"plusieurs le {DAYS[day]} ({', '.join(entry_words(e, plan) for e in found)}) : laquelle ?")
     if len((entry := found[0])["start"]["day"]) == 1:
