@@ -1232,6 +1232,8 @@ class HAClient:
         if not (state := await self.get_entity_state(entity_id)):
             return f"Impossible de lire l'état de {name}"
         value, attributes = state["state"], state.get("attributes", {})
+        if value == "unavailable":  # gone since the last refresh: HA would take the order and drop it
+            return self.offline_reply([entity_id])
         target = attributes.get("temperature")
         if mode and mode not in (modes := self.climate_modes(entity_id)):
             return f"Rien n'a été fait : {name} n'a pas de mode {mode} ({', '.join(modes)})"

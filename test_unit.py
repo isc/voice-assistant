@@ -6944,6 +6944,12 @@ class TestAirConditioners(unittest.IsolatedAsyncioTestCase):
             result = await self.client.climate("climate.combles", **args)
             self.assertEqual((self.sent, getattr(result, "shown", result)), (sent, said), args)
 
+    async def test_offline_since_the_last_refresh(self):
+        self.state["state"] = "unavailable"
+        for args in ({}, {"on": False}, {"temperature": 22.0}, {"mode": "chaud"}):
+            result = await self.client.climate("climate.combles", **args)
+            self.assertEqual((self.sent, result), ([], "Clim combles ne répond pas (hors ligne)"), args)
+
     async def test_a_mode_it_has_not(self):
         self.client.entities["climate.combles"]["attributes"]["hvac_modes"] = ["off", "heat"]
         result = await self.client.climate("climate.combles", mode="froid")
