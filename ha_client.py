@@ -472,8 +472,7 @@ class HAClient:
             logger.error(f"Cannot reach Home Assistant at {self.base_url}: {e}")
             return False
 
-        await self.refresh_entities()
-        return True
+        return await self.refresh_entities()
 
     async def close(self):
         """Close the aiohttp session."""
@@ -559,17 +558,18 @@ class HAClient:
         )
         return [eid for eid in (text or "").split() if eid in self.entities]
 
-    async def refresh_entities(self):
-        """Fetch all states from HA, filter to supported domains, attach area info."""
+    async def refresh_entities(self) -> bool:
+        """Fetch all states from HA, filter to supported domains, attach area info. False, and the devices kept as they
+        were, when HA does not give them: it answers before its states do while it starts."""
         try:
             async with self._session.get(f"{self.base_url}/api/states") as resp:
                 if resp.status != 200:
                     logger.error(f"Failed to fetch HA states: {resp.status}")
-                    return
+                    return False
                 states = await resp.json()
         except Exception as e:
             logger.error(f"Error fetching HA states: {e}")
-            return
+            return False
 
         await self._fetch_areas()
         # A failed call keeps the rooms already known, rather than placing every device nowhere
@@ -673,6 +673,7 @@ class HAClient:
             logger.info(f"Screens: {', '.join(screens) or 'none'}")
         if (schedules := await self._loaded(SCHEDULE_SERVICE)) is not None:
             self.robot_schedules = schedules
+        return True
 
     @property
     def room_groups(self) -> dict[str, list[str]]:

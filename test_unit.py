@@ -8406,5 +8406,20 @@ class TestNamedWhole(unittest.TestCase):
         self.assertEqual(set(found), {"cover.sink", "cover.hob"})
 
 
+class TestConnectWithoutStates(unittest.IsolatedAsyncioTestCase):
+    async def test_a_home_assistant_that_gives_no_states_is_not_connected(self):
+        """Starting, it answers before its states do: a reload took it, every device « non trouvé » for 5 min."""
+        from aiohttp.test_utils import TestServer
+
+        app = web.Application()
+        app.router.add_get("/api/", lambda _: asyncio.sleep(0, web.json_response({"message": "API running."})))
+        app.router.add_get("/api/config", lambda _: asyncio.sleep(0, web.json_response({})))
+        app.router.add_get("/api/states", lambda _: asyncio.sleep(0, web.Response(status=500)))
+        async with TestServer(app) as server:
+            client = HAClient(str(server.make_url("")).rstrip("/"), "token", "", {})
+            self.assertFalse(await client.connect())
+            await client.close()
+
+
 if __name__ == "__main__":
     unittest.main()
