@@ -35,7 +35,7 @@ Pour chacun : écris le test qui échoue, corrige, lance
 `/opt/voice-assistant/venv/bin/python -m unittest test_unit` (tout doit passer), puis un commit
 (`git add` des fichiers voulus, `git commit -m`), un par correction, message en anglais dans le
 style de `git log` : ce qui était faux, ce que montre le journal du {day}, ce qui a été changé. Termine
-le message par la ligne `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`. Ne pousse pas : le
+le message par la ligne `Co-Authored-By: Claude Opus <noreply@anthropic.com>`. Ne pousse pas : le
 script s'en charge, déploie, et reviendra en arrière si le serveur ne redémarre pas.
 Trois corrections au plus par nuit.
 

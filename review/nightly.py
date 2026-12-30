@@ -30,7 +30,7 @@ LIVE = Path("/opt/voice-assistant")
 # /login (home-infra charras/claude-auto)
 CLAUDE = Path.home() / ".local/bin/claude-auto"
 TRANSCRIBE = Path.home() / ".local/bin/transcrire"
-MODEL = "claude-opus-5-5"
+MODEL = "opus"  # Claude Code's alias, the current Opus: a full ID stays behind at each release
 TIMEOUT = 40 * 60
 CONFIG = Path.home() / ".config/voice-assistant-review"
 CLONE = Path.home() / ".local/share/voice-assistant-review/repo"
