@@ -1015,12 +1015,14 @@ def reminder(hour: int, days: Optional[int] = 1):
             return False, f"{expect}, not {len(t.agenda)} events"
         start = datetime.fromisoformat(t.agenda[0]["start"]["dateTime"])
         hours = rf"\b0?{hour} ?(?:h(?:00)?\b|heures?|:00)" + (r"|\bmidi\b" if hour == 12 else "")
+        # « Demain », said on a Friday or a Saturday
+        said_day = r"\b(?:samedi|dimanche" + (r"|demain" if (start.date() - date.today()).days == 1 else "") + r")\b"
         ok = {
             "its day": start.weekday() >= 5 if days is None else (start.date() - date.today()).days == days,
             "its hour": (start.hour, start.minute) == (hour, 0),
             "notified then": t.agenda[0].get("reminders", {}).get("overrides") == AT_ITS_HOUR,
             "the hour said": bool(re.search(hours, t.said)),
-            "the day said": days is not None or bool(re.search(r"\b(?:samedi|dimanche)\b", t.said)),
+            "the day said": days is not None or bool(re.search(said_day, t.said)),
         }
         missed = ", ".join(what for what, held in ok.items() if not held)
         return not missed, expect + (f" (missed: {missed})" if missed else "")

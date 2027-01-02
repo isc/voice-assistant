@@ -53,6 +53,20 @@ _NOT_FOR_CHILDREN = re.compile(
 )
 
 
+# « Dessine-moi… », « un coloriage de… », « génère une photo de… »; « une photo de Zoé » is show_photos', « crée un
+# rappel » the calendar's
+_ASKS_A_DRAWING = re.compile(
+    r"\b(?:re)?dessin|\bcolori(?:age|er)|\bpein(?:s|dre)\b|\billustration"
+    r"|\b(?:gener|invent|imagin|cree|fabriqu)\w*\b.*\b(?:image|photo|portrait|tableau)|\bfai[st]\b.*\b(?:image|portrait)"
+)
+
+
+def asks_a_drawing(request: str) -> bool:
+    """Whether a request may ask for a picture made up, whose tool is offered for it alone: in every prompt, it moved
+    the answers to requests that have nothing to do with it, « ferme les volets » (AD-148)."""
+    return bool(_ASKS_A_DRAWING.search(fold(request)))
+
+
 def style_said(request: str) -> Optional[str]:
     """The style a request asks for, None when it says none: « ajoute-lui un chapeau »."""
     said = fold(request)

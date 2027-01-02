@@ -69,10 +69,10 @@ from ha_client import (
     turns_by_name,
     words,
 )
-from drawings import Drawings, Painter
+from drawings import Drawings, Painter, asks_a_drawing
 from images import find_image
 from photos import UNSEEN, Immich, Slideshow, summary
-from calendar_client import EVENT_WRITES, asks_event, with_a_reminder
+from calendar_client import EVENT_WRITES, asks_event, days_ahead, names_a_day, week_end_said, with_a_reminder
 from places import address_of, day_said, find_place
 from push import Push
 from recordings import RECORDINGS_DAYS, Recordings
@@ -1695,6 +1695,8 @@ class VoiceAssistantServer:
         if function_name == "create_event" and arguments.get("reminder") and with_a_reminder(self._said or ""):
             logger.warning(f"An appointment with a reminder, not a reminder: {arguments}")
             return function_name, {**arguments, "reminder": False}
+        if function_name == "create_event" and week_end_said(self._said or "", start := str(arguments.get("start_datetime"))):
+            return function_name, {**arguments, "start_datetime": f"{start} week-end"}
         if function_name == "set_cover_position" and (whole := self._cover_all_the_way):
             logger.warning(f"Cover position not asked for: {arguments.get('position')}%, {whole} instead")
             return whole, {key: value for key, value in arguments.items() if key != "position"}
@@ -3080,12 +3082,14 @@ class VoiceAssistantServer:
                 "Suivante, précédente, pause, reprendre ou arrêter : slideshow."
             )
 
-        tools = self._tools()
-        # Only these run: a name the model made up (« unlock ») or a tool this house lacks does not
-        offered = {tool["name"] for tool in tools}
-
         conversation = self.conversation
         self._continue(conversation)
+        # « Ajoute-lui un chapeau », « mets-le sur l'écran »: after a drawing too
+        tools = self._tools(drawing=asks_a_drawing(text) or conversation.drawing is not None)
+        # Only these run: a name the model made up (« unlock ») or a tool this house lacks does not
+        offered = {tool["name"] for tool in tools}
+        if self.calendar_client and (names_a_day(text) or conversation.called(EVENT_WRITES | {"query_calendar"})):
+            context.insert(1, days_ahead(datetime.date.today()))
         self._climate_before = names_the_climate(conversation.last_exchange)
         self._event_asked = asks_event(text, conversation.last_messages)
         if conversation.called(_READINGS):
@@ -3350,9 +3354,9 @@ class VoiceAssistantServer:
                 system_prompt += f"\nAppareils disponibles: {entity_list}"
         return system_prompt
 
-    def _tools(self) -> list:
+    def _tools(self, drawing: bool = False) -> list:
         """The tools this home offers, of its household's homes and accounts alone (AD-128): the model is given these,
-        and only these run."""
+        and only these run. `drawing`: whether the request may ask for a picture made up (`asks_a_drawing`)."""
         from llm import get_tool_definitions
 
         homes = [site.name for site in self.sites if site.name]
@@ -3377,7 +3381,7 @@ class VoiceAssistantServer:
             vacuum_schedules=schedules,
             building_door=any(client.building_door for client in clients),
             photos=self.immich is not None,
-            drawings=self.drawings.painter.ready,
+            drawings=drawing and self.drawings.painter.ready,
         )
 
     def _continue(self, conversation) -> None:

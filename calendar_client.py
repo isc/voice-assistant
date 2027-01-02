@@ -11,7 +11,7 @@ import locale
 import logging
 import os
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from ha_client import fold, words
@@ -506,6 +506,23 @@ def with_a_reminder(said: str) -> bool:
     return bool(re.search(r"\bavec (?:un |des )?rappels?\b", fold(said)))
 
 
+_NAMES_A_DAY = re.compile(
+    rf"\b(?:demain|lendemain|{'|'.join(DAYS)}|week-?end|semaines?|jours?|prochaine?s?|rappel\w*|agenda|rendez-vous|rdv)\b"
+)
+
+
+def names_a_day(said: str) -> bool:
+    """Whether a request may be about another day than today."""
+    return bool(_NAMES_A_DAY.search(fold(said)))
+
+
+def days_ahead(today: date) -> str:
+    """The seven days to come and their dates, for the model to read and not work out: on 29 December, it took
+    « demain » for 1 January, « mardi » and « samedi » for other days (AD-148)."""
+    days = [today + timedelta(days=n) for n in range(1, 8)]
+    return "Jours à venir : demain, " + ", ".join(f"{DAYS[day.weekday()]} {day.isoformat()}" for day in days) + "."
+
+
 # The hour of an event with none said, by its moment of the day, or of a day alone (AD-139)
 _HOURS = {"matin": 8, "midi": 12, "apres-midi": 14, "soir": 19, "week-end": 10, "": 9}
 _A_DAY = re.compile(r"\d{4}-\d\d-\d\d")
@@ -528,6 +545,11 @@ def _start(said: str, now: datetime) -> datetime:
         soon = now + timedelta(hours=1)
         start = soon.replace(minute=soon.minute // 30 * 30, second=0, microsecond=0)
     return start
+
+
+def week_end_said(said: str, start: str) -> bool:
+    """« Ce week-end », which the model, given the dates, writes as Saturday's alone: its hour is the week-end's (AD-148)."""
+    return bool(_A_DAY.fullmatch(start.strip()) and re.search(r"\bweek-?\s?end\b", fold(said)))
 
 
 _DAY_SAID = re.compile(rf"\b({'|'.join(DAYS)}) (?:(\d{{1,2}})(?:er)?|premier)\b(?! ?h)")  # not « samedi 15 h »

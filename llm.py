@@ -626,8 +626,8 @@ def get_tool_definitions(
     }
 
     # A picture made up (AD-145), described in English, which the image model reads better (a hedgehog drawn as a mouse,
-    # a helmet as a cap); the parameter's name says so, gemma writing French otherwise. Short and before the calendar's:
-    # longer, or beside show_photos, it had gemma say the photos on show were not found (AD-140)
+    # a helmet as a cap); the parameter's name says so, gemma writing French otherwise. Offered to a
+    # request that may ask for one (`asks_a_drawing`), and late: what comes before it stays in Ollama's cache
     draw_tools = [
         {
             "name": "draw_image",
@@ -684,7 +684,7 @@ def get_tool_definitions(
             },
         },
     ] if photos else []
-    standalone_tools = [weather_tool, place_tool, *timer_tools, *draw_tools, *calendar_tools, *media_tools, image_tool, *photo_tools]
+    standalone_tools = [weather_tool, place_tool, *timer_tools, *calendar_tools, *media_tools, image_tool, *photo_tools, *draw_tools]
     if not ha_client:
         return standalone_tools
 

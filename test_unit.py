@@ -55,6 +55,7 @@ from ha_client import (
     normalize,
     without_home,
 )
+from calendar_client import days_ahead, names_a_day
 import drawings
 from drawings import Drawings, Painter
 from images import Picture, is_about
@@ -2705,13 +2706,39 @@ class TestDrawImage(unittest.IsolatedAsyncioTestCase):
     def test_offered_with_a_card_and_sd_cli(self):
         def offered():
             self.server.calendar_client = self.server.spotify = None
-            return "draw_image" in {t["name"] for t in self.server._tools()}
+            return "draw_image" in {t["name"] for t in self.server._tools(drawing=True)}
 
         self.assertTrue(offered())
         self.server.drawings.painter = Painter(self.folder, "")
         self.assertFalse(offered())
         self.server.drawings.painter = Painter(self.folder / "elsewhere", "GPU-1")
         self.assertFalse(offered())
+
+    async def test_offered_to_a_request_that_may_ask_for_one(self):
+        """In every prompt, it moved « ferme les volets » (AD-148); after a drawing, any request may be about it."""
+        self.server.calendar_client = self.server.spotify = None
+        self.server._keep_llm_loaded = lambda: None
+
+        async def offered(text: str) -> bool:
+            self.server.new_request("phone42")
+            with patch("llm.chat_completion", AsyncMock(return_value={"role": "assistant", "content": "Oui ?"})) as chat:
+                await self.server.process_with_llm(None, text)
+            return "draw_image" in {tool["name"] for tool in chat.await_args.args[4]}
+
+        self.assertFalse(await offered("Ajoute-lui un chapeau."))
+        self.assertTrue(await offered("Dessine-moi un chat."))
+        await self.draw({"english_prompt": "a cat"})
+        self.assertTrue(await offered("Ajoute-lui un chapeau."))
+        await self.shown()
+
+    def test_what_may_ask_for_one(self):
+        for asks in ("Dessine-moi un dragon.", "Tu peux redessiner le chat ?", "Fais-moi un coloriage de château.",
+                     "Génère une photo d'un chat sur la Lune.", "Invente une image de robot.", "Fais-moi une image de dragon.",
+                     "Un dessin à colorier", "Peins-moi un bateau."):  # fmt: skip
+            self.assertTrue(drawings.asks_a_drawing(asks), asks)
+        for not_one in ("Ferme les volets.", "Montre-moi des photos de Zoé.", "Crée un rappel pour demain.", "Montre-moi un okapi.",
+                        "Trouve une photo de Zoé qui se brosse les dents.", "Il fait combien dehors ?", "Fais voir les photos de la plage."):  # fmt: skip
+            self.assertFalse(drawings.asks_a_drawing(not_one), not_one)
 
     async def test_the_app_gets_it_once_drawn(self):
         call, result = await self.draw({"english_prompt": "A green dragon."})
@@ -3957,6 +3984,53 @@ class TestCalendarFormatEvent(unittest.TestCase):
         }
         result = _format_event(item)
         self.assertEqual(result["title"], "(sans titre)")
+
+
+class TestDaysAhead(unittest.IsolatedAsyncioTestCase):
+    """On 29 December, « demain » was 1 January: the model is given the dates, when a request names a day (AD-148)."""
+
+    def test_over_the_year_end(self):
+        self.assertEqual(days_ahead(date(2026, 12, 29)),
+                         "Jours à venir : demain, mercredi 2026-12-30, jeudi 2026-12-31, vendredi 2027-01-01, samedi 2027-01-02, "
+                         "dimanche 2027-01-03, lundi 2027-01-04, mardi 2027-01-05.")  # fmt: skip
+
+    def test_what_names_a_day(self):
+        for said in ("Rappelle-moi demain d'acheter du pain", "Mets le dentiste mardi à 10h", "ce week-end", "la semaine prochaine",
+                     "Il y a quoi à l'agenda ?", "Décale-le au lendemain", "dans trois jours"):  # fmt: skip
+            self.assertTrue(names_a_day(said), said)
+        for said in ("Ferme les volets", "Bonjour", "Mets France Inter", "Quelle heure est-il ?"):
+            self.assertFalse(names_a_day(said), said)
+
+    def test_the_week_ends_hour(self):
+        server = make_server()
+        for said, start, kept in (
+            ("Rappelle-moi ce week-end de tondre", "2027-01-02", "2027-01-02 week-end"),
+            ("Rappelle-moi ce week-end de tondre", "2027-01-02 15:00", "2027-01-02 15:00"),
+            ("Rappelle-moi samedi de tondre", "2027-01-02", "2027-01-02"),
+        ):
+            server.new_request(None)
+            server._said = said
+            _, arguments = server._as_asked("create_event", {"start_datetime": start})
+            self.assertEqual(arguments["start_datetime"], kept)
+
+    async def test_told_to_a_request_that_names_one(self):
+        server = make_server()
+        server.ha_client, server.calendar_client = make_client(), MagicMock()
+        server._keep_llm_loaded = lambda: None
+
+        async def told(text: str) -> bool:
+            with patch("llm.chat_completion", AsyncMock(return_value={"role": "assistant", "content": "Quand ?"})) as chat:
+                await server.process_with_llm(None, text)
+            return any("Jours à venir" in message.get("content", "") for message in chat.await_args.args[3])
+
+        self.assertTrue(await told("Mets un rappel pour demain"))
+        self.assertFalse(await told("Ferme les volets"))
+        # « Plutôt à 9h », after an event
+        call = {"id": "1", "function": {"name": "create_event", "arguments": "{}"}}
+        server.conversation.history = [{"role": "user", "content": "…"}, {"role": "assistant", "tool_calls": [call]},
+                                       {"role": "tool", "tool_call_id": "1", "content": "ok"}]  # fmt: skip
+        server.conversation.last_time = time.time()
+        self.assertTrue(await told("Plutôt à 9h"))
 
 
 class TestCalendarFormatDate(unittest.TestCase):
