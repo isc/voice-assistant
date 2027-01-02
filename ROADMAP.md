@@ -48,6 +48,20 @@ The trial, its sentences and its files are kept in charras's `/opt/tts-essais/ph
 
 The request's language is already known: `language.py` (fastText, AD-093) gives a conversation the language of its wake-word request, when sure of it.
 
+### Scenes kept by voice
+« Retiens cette ambiance, appelle-la cinéma », then « mets cinéma »: the lights and shutters of a room as they are, kept under a name and put back later. Nothing here does it today. The idea comes from DHH's [hctl](https://github.com/dhh/hctl) (read 2027-01-02, not run), whose `routines capture <name> [--rooms …] [--shades]` reads the levels and writes them down as the commands that set them again. Not started (Ivan, 2027-01-02).
+- **What is kept**: the devices of the rooms named, each with its state, brightness or position; the lights that are off too, or « mets cinéma » leaves on what was lit since. Never a lock, an alarm or a door, nor the plugs `only_by_name` holds back (AD-128).
+- **Where**: a file of the household, as `timers.json` is (AD-127), each scene its home's: Ivan's parents' scenes are theirs, and none crosses (AD-128). HA has `scene.create` and `scene.apply` (Charras, 2026.12.3); to check, whether a scene made by `scene.create` outlives a restart of HA. If not, our file holds it and `scene.apply` may still set it in one call.
+- **By voice**: kept, put on, listed, renamed, forgotten; a name already taken is asked about, not overwritten. In the web app, a scene is a shortcut (AD-065).
+
+### Rules made by voice
+« Ferme les volets tous les soirs au coucher du soleil », « éteins tout à minuit en semaine »: an action that comes back. Today an action can wait, once and within a day (AD-135), and the robot vacuum alone has weekly schedules (AD-108). hctl has them as data its agent writes (`rules`: an hour and its days, sunrise or sunset with an offset, an event). Not started (Ivan, 2027-01-02).
+- **First version**: an hour with its days, sunrise and sunset; the actions `later` already takes, and the scenes above. Said, listed, suspended and removed by voice. A device's event (a door opened, a ring) after that, if asked for.
+- **To decide, who runs them**: our server, as timers that repeat, with the same call resolved by the same words (AD-135), or an automation written into the home's HA, which has the sun's triggers and runs at Paris and Strasbourg with charras down. To check for HA: a way to write one from outside, and that the rules made by voice are told from the automations already there, which the assistant never changes.
+- **Limits**: never an unlock, a disarm or the building's door, as for `later`. A rule is its home's, and its household's alone (AD-128). Nobody hears it run: the reply that makes it says the days, the hour and the devices, and the app shows the rules in force.
+
+**For both, the room in the prompt**: Paris's was already up to 7.4K tokens of 8K in December (AD-135). Two more tools may need "Tools picked per request" first; measure before writing them.
+
 ## Screen
 
 ### Our own Cast receiver
