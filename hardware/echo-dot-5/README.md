@@ -41,7 +41,8 @@ unnecessary.
   satellite: his changes are published (chrisbraucker's firebreak, TWRP and `cheesecake-os-builder`,
   « mostly nonfunctional so far »), a second owner wrote down how the kernel drives the display
   (which byte lights which LED, for the three makes of driver) and is making a jig to flash without
-  soldering. All of it in issue 253.
+  soldering. All of it in issue 253. A satellite on it then landed on 2026-12-29 (see **The voice
+  satellite landed on 2026-12-29** below), and issue 253 closed.
 - **Amazon's update of 2026-11-25 does not close it** on the model without clock: Fire OS 6575.1, build 8888,
   ships the same boot loader and secure chain as build 8349, byte for byte, and an owner unlocked a unit on 8888
   by the 8349 route, start to end, no one-way step asked (echo-dot-assist issue 355, 2026-12-11, read
@@ -67,7 +68,7 @@ exploit (echo-dot-assist issue 188).
 
 ## Equipping a unit: a no-solder jig, and what was ordered
 
-Updated 2026-12-19. The three wires the route needs no longer have to be soldered to the board. A
+Updated 2027-01-02. The three wires the route needs no longer have to be soldered to the board. A
 reusable jig holds three spring probes against the `J9` pads; it screws to the base through two of the
 existing screw holes, the rubber foot peeled off, without opening the shell. One jig does every unit
 in turn — only the probes are fixed in it, once; the jig itself unscrews and moves to the next.
@@ -87,10 +88,13 @@ Assembly, from this model's README and the jig's: solder the three wires to the 
 the probes (ground, D−, D+), never along the barrel; **cut the 5 V (VBUS) short and insulate it —
 never connect it**; set the probe tips **12 mm** below the platform; fix the probes with the
 insulating adhesive; check continuity to each USB signal and no shorts before use. Print in PLA,
-standard finish, ~20 % infill. At the pads, power inlet up: GND is the centre pad, D− directly below
-it, D+ beside — the same positions as `cannoli` (denizkoekden, issue 253). The mechanical fit of this
-`cannoli`-designed jig on the clock model is **not yet confirmed**: check the probe alignment before
-fixing them.
+standard finish, ~20 % infill. At the pads, `FLEX SIDE` up: GND is the centre pad, D− directly below
+it, D+ the corner pad left of D− — the positions echo-dot-assist now publishes for `cheesecake` (its
+`cheesecake` README and `docs/img/cheesecake-pads-*.svg`), the same as `cannoli`'s (denizkoekden,
+issue 253). **On the clock model the pad right of GND carries 12 V**: no probe goes there — the three
+sit on GND, D− and D+, which avoid it — and tape it over before soldering, in case a probe slips. The
+mechanical fit of this `cannoli`-designed jig on the clock shell is **not yet confirmed**: check the
+probe alignment, and that nothing lands on the 12 V pad, before fixing them.
 
 Two other no-solder-to-board designs exist, both reusable, more universal if the ECHO REBORN jig does
 not seat on the clock shell: a programming plug (wvsbsp/Bernhard, discussion 351, tested on two units)
@@ -102,10 +106,26 @@ TECHO5).
 macOS, no extra host setup, leaving rooted Fire OS 8349 in slot A, TWRP in slot B and root adb, the
 clock display then driven on the hardware (the Awinic `aw21036` variant). An AI-assisted write-up, the
 owner says, but hardware-confirmed; from issue 253. So `firebreak` now carries a `cheesecake` route,
-and the unlock runs on Ivan's own M1 Mac under macOS. **Still missing: the voice satellite (hassmic)
-is not ported to the clock model** — one can root it and drive the display, not yet make it a Home
-Assistant satellite. `cheesecake-os-builder` is gone (404 on 2026-12-16). Separately the 4th
-generation without clock (`brownie`) is now rooted too, firebreak's `cannoli` way (discussion 305).
+and the unlock runs on Ivan's own M1 Mac under macOS. `cheesecake-os-builder` is gone (404 on
+2026-12-16). Separately the 4th generation without clock (`brownie`) is now rooted too, firebreak's
+`cannoli` way (discussion 305).
+
+**The voice satellite landed on 2026-12-29** — the condition Ivan set to resume here (ROADMAP, « A
+satellite inside an Echo Dot 5 »). Two ports now run on the clock model, both speaking ESPHome's
+native API, so this server should take either as it takes a Voice PE (not tried):
+
+- **hassmic** (echo-dot-assist, PR 322, issue 253 closed): rooted stock Fire OS with an **overlay**,
+  the clock shown through Amazon's own `displayd`. It runs on three clock units by their owners'
+  reports; the AW21036 display driver is tried on hardware, the LP5036 and IS31FL3246 are from the
+  firmware alone. Installed in one command,
+  `firebreak unlock --device cheesecake --overlay hassmic-cheesecake-overlay.zip`.
+- **TECHO5 Dot** (techo5-dot, PR 125): Alpine Linux and `echod` in place of Fire OS, « new, run on
+  very few units ».
+
+`firebreak` (Gamer92000's fork) now carries a first-class `cheesecake` route (its `docs/cheesecake.md`,
+run on four clock units to date), so the unlock and the chosen port go on in one run from Ivan's M1
+Mac. hassmic is the more tried of the two, and keeps the stock clock: the first unit, already opened,
+goes with it first.
 
 **What was ordered for the first unit** (2026-12-19), delivered to Paris:
 
